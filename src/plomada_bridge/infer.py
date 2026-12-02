@@ -120,6 +120,12 @@ AREA_TEXT = re.compile(
     re.IGNORECASE,
 )
 NUMBER_TEXT = re.compile(r"^[A-Z]?\d{1,3}[A-Z]?$", re.IGNORECASE)
+# Notes written on a plan that are not room names: slopes, projections of other floors, level titles, axes.
+ANNOTATION_TEXT = re.compile(
+    r"\bPDTE\b|PENDIENTE|\d\s*%|PROYECCI|^\s*NIVEL\b|^\s*SUBSUELO\b|^\s*PLANTA\b|FACHADA SEPARADA|"
+    r"\bEJE\b|\bCOTA\b|\bESC\.?\s*1\s*:",
+    re.IGNORECASE,
+)
 DIMENSION_TEXT = re.compile(r"^[\d\s.,x\u00d7/+\-=%:()]+$", re.IGNORECASE)
 
 
@@ -2382,13 +2388,20 @@ class _Inferrer:
                 continue
             if DIMENSION_TEXT.match(head) or sum(ch.isalpha() for ch in head) < 2:
                 continue
+            if ANNOTATION_TEXT.search(" ".join(lines)):  # a slope, a projection, a level title: not a room
+                self.report.setdefault("annotations_skipped", []).append(" ".join(lines)[:40])
+                continue
             extra_num, extra_area = None, None
+            words = [head]
             for line in lines[1:]:
                 if m := AREA_TEXT.match(line):
                     extra_area = float(m.group(1).replace(",", ".")) * 1e6
                 elif NUMBER_TEXT.match(line):
                     extra_num = line
-            names.append((t, head, extra_num, extra_area))
+                elif sum(ch.isalpha() for ch in line) >= 2:
+                    words.append(line)  # a name written on two or three lines: SALA DE / ENSAYO TEATRO
+            name = re.sub(r"(\s*\|\s*)+", " - ", " ".join(" ".join(words).split())).strip(" -")
+            names.append((t, name, extra_num, extra_area))
         used_n: set[int] = set()
         used_a: set[int] = set()
         out = []

@@ -206,9 +206,10 @@ module Plomada
 
     # Text and position of a room label.
     def room_label(room, config = CONFIG)
-      area = format('%.2f', room['area'].to_f / 1_000_000.0)
       head = room['number'] ? "#{room['number']} #{room['name']}" : room['name']
-      { text: "#{head}\n#{area} m²", at: [room['at'][0], room['at'][1], config[:room_label_z_mm]] }
+      # no area written on the plan: no area line (never a made-up 0.00 m²)
+      text = room['area'].to_f.positive? ? "#{head}\n#{format('%.2f', room['area'].to_f / 1_000_000.0)} m²" : head
+      { text: text, at: [room['at'][0], room['at'][1], config[:room_label_z_mm]] }
     end
   end
 end
