@@ -123,6 +123,7 @@ NUMBER_TEXT = re.compile(r"^[A-Z]?\d{1,3}[A-Z]?$", re.IGNORECASE)
 DIMENSION_TEXT = re.compile(r"^[\d\s.,x\u00d7/+\-=%:()]+$", re.IGNORECASE)
 
 
+COLUMN_PIECE_MM = 1500.0  # thick wall pieces shorter than this, touching a column, are part of it
 _PROBE_WALL = {"id": "__probe__", "axis": [[0.0, 0.0], [1000.0, 0.0]], "thickness": 100.0}
 
 
@@ -2509,6 +2510,8 @@ class _Inferrer:
             windows=self.report["layers"].get("windows") or (lay.windows if lay else None),
             walls=self.report["layers"].get("walls"),
             ignore=ign or None,
+            doors=self.report["layers"].get("doors") or (lay.doors if lay else None),
+            door_points=[tuple(o["at"]) for o in self.report["openings"] if o.get("kind") == "door" and "at" in o],
         )
         ex = extract_extras(self.entities, self.k, opts, walls)
         self.report["extras"] = {k: v for k, v in ex.report.items() if k not in ("assumptions", "issues")}
@@ -2537,6 +2540,18 @@ class _Inferrer:
                 reason = f"{length:.0f} mm long for {w['thickness']:g} mm thick: a stub, not a wall"
             elif cols is not None and band.area > 0 and band.intersection(cols).area > 0.6 * band.area:
                 reason = "lies inside a column outline: the column's own faces"
+            elif (
+                cols is not None
+                and not w.get("closed")
+                and length < COLUMN_PIECE_MM
+                and w["thickness"] >= 300.0
+                and band.distance(cols) <= 60.0
+            ):
+                # a short thick piece against a column (its cladding, a duct beside it) is solid with it: a
+                # column of its own outline, never a wall with a window in it
+                ring = [[round(x, 1), round(y, 1)] for x, y in list(band.exterior.coords)[:-1]]
+                columns.append({"v": 1, "kind": "column", "id": f"C{len(columns) + 1}", "outline": ring})
+                reason = f"{length:.0f} mm piece against a column: built as a solid column beside it"
             if reason:
                 self.report["dropped"].append({"what": "wall", "id": w["id"], "axis": w["axis"], "reason": reason})
             else:

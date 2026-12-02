@@ -28,6 +28,12 @@ side by side, glazed façades, 137 column blocks, ~600 furniture blocks, built-i
   EntitiesBuilder (30 000 lines in 0.6 s).
 - `save_model`: purges unused items then saves on SketchUp's idle tick, so SketchUp 2025's "Purge Unused?"
   dialog never blocks the bridge.
+- Context rules in `extras`: vegetation classified by canopy size and inside/outside (tree, shrub, potted
+  plant, generic `VEG_*` library keys, trunks merged into canopies); linework furniture read by what surrounds
+  it (table with seats, bed, stool, counter against a wall or holding a sink, rug under furniture, outline drawn
+  around a block); built-in pieces closed against wall faces; basins and hobs seated in their counter; door
+  blocks outside wall openings built as closed leaves from their swing arc; short thick pieces against a column
+  built as solid columns.
 - Inference drops stub walls shorter than their thickness, a column's own faces drawn on the wall layer, and
   walls with a vertex outside the region, each reported.
 

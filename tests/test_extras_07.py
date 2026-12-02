@@ -175,3 +175,62 @@ def test_repair_slides_or_drops_openings() -> None:
     fixed2, how2 = repair_overlap(plan, msg2)
     assert fixed2["openings"] == [] and "(W13)" in how2
     assert repair_overlap(plan, "something else entirely") is None
+
+
+# --- 0.7 context rules: doors, vegetation, furniture by what surrounds it ------------------------
+
+
+def _sheet_context(tmp_path: Path) -> Path:
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    for name in ("02. MUROS", "07. PUERTAS", "09. MOBILIARIO FIJO", "10. MOBILIARIO", "11. VEGETACION"):
+        doc.layers.add(name)
+    door = doc.blocks.new("PUERTA SHAFT")  # leaf drawn open along +y, threshold along +x: closed along x
+    door.add_line((0, -0.2), (0, 0.3))
+    door.add_line((0.02, -0.2), (0.02, 0.3))
+    door.add_line((0.02, 0.3), (0, 0.3))
+    door.add_arc((-0.025, -0.225), 0.526, 3, 85)
+    door.add_line((0, -0.2), (0.5, -0.2))
+    chair = doc.blocks.new("SILLA")
+    chair.add_lwpolyline([(-0.22, -0.22), (0.22, -0.22), (0.22, 0.22), (-0.22, 0.22)], close=True)
+    tree = doc.blocks.new("COPA_X")  # an unnamed canopy: many short wiggly segments, 5 m across
+    pts = [
+        (2.5 * math.cos(t / 300 * math.tau) * (1 + 0.05 * math.sin(7 * t)), 2.5 * math.sin(t / 300 * math.tau))
+        for t in range(600)
+    ]
+    for a, b in zip(pts, pts[1:], strict=False):
+        tree.add_line(a, b)
+    msp = doc.modelspace()
+    _room(msp, 0.0, w=12.0, d=8.0)
+    msp.add_blockref("PUERTA SHAFT", (6.0, 4.0), dxfattribs={"layer": "07. PUERTAS"})
+    # a 2 x 0.9 table with two chairs, a lone 2 x 1.4 bed, a round 0.4 stool, a counter against the north wall
+    msp.add_lwpolyline([(1, 1), (3, 1), (3, 1.9), (1, 1.9)], close=True, dxfattribs={"layer": "10. MOBILIARIO"})
+    msp.add_blockref("SILLA", (1.5, 0.6), dxfattribs={"layer": "10. MOBILIARIO"})
+    msp.add_blockref("SILLA", (2.5, 2.3), dxfattribs={"layer": "10. MOBILIARIO"})
+    msp.add_lwpolyline([(8, 1), (10, 1), (10, 2.4), (8, 2.4)], close=True, dxfattribs={"layer": "10. MOBILIARIO"})
+    msp.add_circle((5, 2), 0.2, dxfattribs={"layer": "09. MOBILIARIO FIJO"})
+    msp.add_lwpolyline([(4, 8), (4, 7.4), (7, 7.4), (7, 8)], dxfattribs={"layer": "09. MOBILIARIO FIJO"})
+    msp.add_blockref("COPA_X", (20.0, 4.0), dxfattribs={"layer": "05. PROYECCIONES 2"})
+    path = tmp_path / "contexto.dxf"
+    doc.saveas(path)
+    return path
+
+
+def test_context_rules(tmp_path: Path) -> None:
+    roles = LayerRoles(
+        walls=["02. MUROS"],
+        doors=["07. PUERTAS"],
+        furniture=["09. MOBILIARIO FIJO", "10. MOBILIARIO", "05. PROYECCIONES 2"],
+    )
+    res = infer_plan(_sheet_context(tmp_path), InferOptions(units="m", layers=roles, extras=True))
+    by = {}
+    for o in res.plan.objects:
+        by.setdefault(o.name, []).append(o)
+    leaf = by["PUERTA_HOJA"][0].outline
+    assert abs(leaf[1][1] - leaf[0][1]) < 50 and abs(leaf[1][0] - leaf[0][0]) > 400, "closed leaf runs along x"
+    assert by["MOBILIARIO_MESA"][0].height == 750  # a piece with two chairs is a table
+    assert by["MOBILIARIO_CAMA"][0].height == 500  # a lone 2 x 1.4 rectangle is a bed
+    assert by["MOBILIARIO_BANQUETA"][0].height == 450  # a small round piece is a stool
+    assert by["MOBILIARIO_FIJO_MESADA"][0].height == 900, "a counter drawn against a wall closes on its face"
+    canopy = by["COPA_X"][0]
+    assert canopy.model == "VEG_ARBOL_MEDIANO" and canopy.category == "tree"

@@ -86,6 +86,26 @@ to look at each plan on its own):
 6. `save_model()`: never File > Save or `execute_ruby` to save (SketchUp 2025's "Purge Unused?" dialog
    blocks Plomada).
 
+**What extras reads from context (0.7), so check these in the report and the captures:**
+- *Vegetation by size and place, never by block name*: a canopy of 3 m or more is a tree (`VEG_ARBOL_GRANDE`
+  from 5.5 m, else `VEG_ARBOL_MEDIANO`), 1-3 m outside the slab a shrub (`VEG_ARBUSTO`), else a potted plant
+  (`VEG_MACETA_GRANDE` / `_CHICA`); a trunk block inside a canopy merges into it. Map one model per `VEG_*` key.
+  An unnamed block counts as vegetation by its drawing (hundreds of short segments) only when tree-sized or on a
+  vegetation layer.
+- *Linework furniture by its neighbours*: two or more seats around a piece make it a table (750); a lone
+  rectangle 1.85-2.25 m long is a bed (500); a small round piece a stool (450); 50 cm or deeper against a wall
+  a counter (900), and a free counter with no sink or hob a table; a piece holding other pieces over 30 % of
+  it is a rug (15 mm); linework drawn around a block that fills it is that block's outline (dropped). Built-in
+  pieces close against wall faces (a counter drawn with three lines).
+- *Basins and hobs* sit in the counter under them; a wall basin with none hangs at 400 mm.
+- *Door blocks outside any wall opening* (shaft fronts, cubicles) become closed leaves, hinged at the swing
+  arc's centre, closed toward the arc end the drawn leaf does not reach.
+- *Short thick wall pieces against a column* are built as solid columns, never walls with a window.
+
+**Review like an architect, floor by floor.** After each floor: a top view beside the CAD crop and two or
+three close views (`capture_view`); name what is wrong, fix the rule or add the missing piece to the plan,
+rebuild that floor, look again. Never rebuild every floor blind.
+
 **Furniture that looks right.** Objects take the library model mapped to their **block name** in
 `mapa_componentes.json` → `designcenter`. Look at the block in its own axes to find its front (where a
 person faces it); models face −y; set `rot` (front −y: 0, +x: 90, +y: 180, −x: 270) so chairs around a round

@@ -44,6 +44,15 @@ GLASS_ANGLE = math.radians(1.0)
 SLAB_CLOSE_MM = 1500.0  # gaps this wide between built things close into one slab
 OBJECT_MIN_MM = 120.0  # blocks smaller than this on both sides are symbols, not objects
 OUTLINE_MAX_VERTS = 48
+VEG_TREE_MM = 3000.0  # a canopy this wide or wider is a tree
+VEG_BIG_TREE_MM = 5500.0
+VEG_TRUNK_CANOPY_MM = 4000.0  # canopy given to a lone trunk block
+TRUNK = re.compile(r"TRONCO|TRUNK", re.IGNORECASE)
+PALM = re.compile(r"PALM", re.IGNORECASE)
+SEATS = ("chair", "armchair", "sofa", "stool", "bench")
+SEAT_REACH_MM = 700.0  # a seat this close to a piece's edge sits at it
+INNER_EDGE_MM = 250.0  # a nested outline this close everywhere to its container is the same piece's inner edge
+DOOR_TAKEN_MM = 700.0  # a door block this close to a wall opening is that opening's door
 LOOSE_LAYER = re.compile(r"MOBIL|MUEBLE|FURN|EQUIP", re.IGNORECASE)
 FIXED_LAYER = re.compile(r"FIJO|FIXED|BUILT|EMPOTR|MESADA|COUNTER", re.IGNORECASE)
 FIXED_BENCH_WIDTH = 650.0  # mm: narrower built-in pieces are benches
@@ -84,7 +93,7 @@ CATEGORIES: tuple[tuple[re.Pattern[str], str, float, float], ...] = tuple(
         (r"LAVAMANOS|LAVATORIO|BACHA|BASIN|LAVABO", "basin", 850.0, 0.0),
         (r"DUCHA|SHOWER|BAÑERA|BANERA|BATHTUB|TINA|^A\$C7D711B8D$", "shower", 60.0, 0.0),
         (r"PIANO", "piano", 1000.0, 0.0),
-        (r"GUITAR|BATERIA|DRUM|INSTRUM", "instrument", 1000.0, 0.0),
+        (r"GUITAR|BATERIA|DRUM|INSTRUM|^CA_MUS|MUSIC", "instrument", 1000.0, 0.0),
         (r"MICROF|MIC\b|ATRIL|STAND", "stand", 1500.0, 0.0),
         (r"EASEL|CABALLETE", "easel", 1700.0, 0.0),
         (r"POTTERY|TORNO|WHEEL|KILN|HORNO", "equipment", 800.0, 0.0),
@@ -110,6 +119,8 @@ class ExtrasOptions:
     windows: list[str] | None = None
     walls: list[str] | None = None
     ignore: list[str] | None = None
+    doors: list[str] | None = None
+    door_points: list[tuple[float, float]] = field(default_factory=list)  # mm, doors already set in walls
 
 
 @dataclass
@@ -222,6 +233,7 @@ def _sagitta(p: Any) -> float:
 
 class _Extractor:
     def __init__(self, entities: list[Any], k: float, opts: ExtrasOptions, walls: list[dict[str, Any]]) -> None:
+        self.organic: set[str] = set()  # object ids drawn as vegetation (many short wiggly segments)
         self.entities = entities
         self.k = k
         self.o = opts
@@ -262,14 +274,16 @@ class _Extractor:
         return _match(layer, self.o.ignore)
 
     def run(self) -> Extras:
-        column_ents, glass, objects, fixed, loose = [], [], [], [], []
+        column_ents, glass, objects, fixed, loose, doors = [], [], [], [], [], []
         for e in self.entities:
             layer = e.dxf.get("layer", "0")
             if self.ignored(layer):
                 continue
             kind = e.dxftype()
             name = e.dxf.name if kind == "INSERT" else ""
-            if self.is_column_layer(layer) or (kind == "INSERT" and _has_token(name, COLUMN_TOKENS)):
+            if kind == "INSERT" and (_match(layer, self.o.doors) or _has_token(name, ("PUERTA", "DOOR"))):
+                doors.append(e)
+            elif self.is_column_layer(layer) or (kind == "INSERT" and _has_token(name, COLUMN_TOKENS)):
                 column_ents.append(e)
             elif self.is_window_layer(layer):
                 glass.extend(segments(e))
@@ -291,11 +305,14 @@ class _Extractor:
                     loose.extend(segments(e))
         self.columns(column_ents)
         self.glazing(glass)
+        self.door_leaves(doors)
         self.objects(objects)
         self.fixed(fixed)
         self.fixed(loose, movable=True)
         self.rugs()
         self.slab()
+        self.vegetation()
+        self.furnish()
         rep = self.out.report
         rep["columns"], rep["curtain_walls"] = len(self.out.columns), len(self.out.curtain_walls)
         rep["objects"] = len(self.out.objects)
@@ -421,6 +438,8 @@ class _Extractor:
                 continue
             cat, height, base = _category(name, layer)
             box = self._local_box(e)
+            if _organic(segs, max(max(xs) - min(xs), max(ys) - min(ys)) / self.k):
+                self.organic.add(f"O{n + 1}")
             n += 1
             cats[cat] += 1
             ins = e.dxf.insert
@@ -469,14 +488,49 @@ class _Extractor:
         # drawings leave hairline gaps where pieces meet: grow the lines by FIXED_GAP_MM, take the regions they
         # enclose and grow those back, so a gap under 2 * FIXED_GAP_MM still closes a face
         ink = unary_union([ln.buffer(FIXED_GAP_MM, cap_style=1, join_style=2) for ln in lines])
-        faces = [Polygon(h).buffer(FIXED_GAP_MM, join_style=2) for p in _polys(ink) for h in p.interiors]
+        if not movable and self.walls:
+            # built-in pieces use a wall's face as their back (a counter drawn with three lines): close the faces
+            # against the wall faces too, then keep only what is not the wall itself and is mostly drawn as
+            # furniture
+            walls = unary_union(
+                [
+                    LineString(
+                        [(v[0], v[1]) for v in w["axis"]] + ([tuple(w["axis"][0][:2])] if w.get("closed") else [])
+                    ).buffer(w["thickness"] / 2.0, cap_style=2, join_style=2)
+                    for w in self.walls
+                    if len(w["axis"]) >= 2
+                ]
+            )
+            closing = unary_union([ink, walls.boundary.buffer(FIXED_GAP_MM)])
+            found = [Polygon(h).buffer(FIXED_GAP_MM, join_style=2) for p in _polys(closing) for h in p.interiors]
+            faces = []
+            for f in found:
+                if f.area <= 0.05e6 or f.intersection(walls).area > 0.3 * f.area:
+                    continue
+                drawn = f.boundary.intersection(ink.buffer(FIXED_GAP_MM)).length / max(f.boundary.length, 1.0)
+                if drawn >= 0.4:
+                    faces.append(f)
+        else:
+            faces = [Polygon(h).buffer(FIXED_GAP_MM, join_style=2) for p in _polys(ink) for h in p.interiors]
         faces = [f for f in faces if f.area > 0.05e6]
-        # a piece drawn with an inner edge (a top and its nosing, a planter's rim) nests faces: keep the outer one
+        # a piece drawn with an inner edge (a top and its nosing) nests a near-copy of itself: keep the outer one.
+        # A face holding smaller pieces that cover 30 % of it or more is a rug or a zone around them (a round
+        # sofa on a rug): it becomes a 15 mm rug and the pieces stay. Smaller nested pieces (a planter set in a
+        # table) go with their container.
         kept_faces: list[Polygon] = []
+        nested: dict[int, list[Polygon]] = {}
         for f in sorted(faces, key=lambda p: -p.area):
-            if any(k.intersection(f).area > 0.8 * f.area for k in kept_faces):
-                continue
-            kept_faces.append(f)
+            host = next((i for i, k in enumerate(kept_faces) if k.intersection(f).area > 0.8 * f.area), None)
+            if host is None:
+                kept_faces.append(f)
+            elif f.exterior.hausdorff_distance(kept_faces[host].exterior) > INNER_EDGE_MM:
+                # not an inner edge of its container (an offset copy of its outline): a piece standing on it
+                nested.setdefault(host, []).append(f)
+        rugs: set[int] = set()
+        for i, inner in nested.items():
+            if sum(f.area for f in inner) >= 0.3 * kept_faces[i].area:
+                rugs.add(id(kept_faces[i]))
+                kept_faces.extend(inner)
         faces = kept_faces
         n = sum(1 for o in self.out.objects if o["id"].startswith("F"))
         for f in sorted(faces, key=lambda p: (round(p.bounds[1]), round(p.bounds[0]))):
@@ -484,12 +538,28 @@ class _Extractor:
             xy = list(rect.exterior.coords)
             sides = sorted((math.dist(xy[0], xy[1]), math.dist(xy[1], xy[2])))
             width = f.area / max(sides[1], 1.0)  # mean width: a curved bench is narrow though its box is not
-            if width > FIXED_MAX_WIDTH or f.area > 40e6:
+            if (width > FIXED_MAX_WIDTH and id(f) not in rugs) or f.area > 40e6:
                 continue
             ring = _ring(Polygon(f.exterior), tol=8.0, max_verts=OUTLINE_MAX_VERTS * 2)
             if ring is None:
                 continue
             n += 1
+            if id(f) in rugs:
+                self.out.objects.append(
+                    {
+                        "v": 1,
+                        "kind": "object",
+                        "id": f"F{n}",
+                        "name": "MOBILIARIO_ALFOMBRA",
+                        "category": "rug",
+                        "outline": ring,
+                        "height": 15.0,
+                        "z": 0.0,
+                        "layer": segs[0][2],
+                        "material": "MAT_mobiliario",
+                    }
+                )
+                continue
             if movable:  # loose furniture drawn as linework: a table top on legs-height massing
                 if width < 300.0:
                     n -= 1
@@ -551,6 +621,214 @@ class _Extractor:
             self.out.report["assumptions"].append(
                 f"{n} loose piece(s) with furniture standing inside read as rugs or platforms (15 mm), not tables"
             )
+
+    # doors outside the walls (0.7)
+
+    def door_leaves(self, ents: list[Any]) -> None:
+        """A door block that no wall opening took (a shaft's front, a cubicle door between partitions) is built as
+        its leaf, closed across its opening, 40 mm thick and 2100 mm high. The swing arc tells where: its centre is
+        the hinge, the arc end the drawn (open) leaf reaches is the open position, the other end the closed one."""
+        n = 0
+        for e in ents:
+            leaf = _closed_leaf(e)
+            if leaf is None:
+                continue
+            (hx, hy), (cx, cy) = (self.mm(leaf[0]), self.mm(leaf[1]))
+            width = math.dist((hx, hy), (cx, cy))
+            if not 400.0 <= width <= 2000.0:
+                continue
+            ux, uy = (cx - hx) / width, (cy - hy) / width
+            nx, ny = -uy * 20.0, ux * 20.0
+            ring = [
+                [_r(hx + nx), _r(hy + ny)],
+                [_r(cx + nx), _r(cy + ny)],
+                [_r(cx - nx), _r(cy - ny)],
+                [_r(hx - nx), _r(hy - ny)],
+            ]
+            mid = Point((hx + cx) / 2.0, (hy + cy) / 2.0)
+            if any(mid.distance(Point(q)) <= DOOR_TAKEN_MM for q in self.o.door_points):
+                continue
+            n += 1
+            self.out.objects.append(
+                {
+                    "v": 1,
+                    "kind": "object",
+                    "id": f"D{n}",
+                    "name": "PUERTA_HOJA",
+                    "category": "door",
+                    "outline": ring,
+                    "height": 2100.0,
+                    "z": 0.0,
+                    "layer": e.dxf.get("layer", "0"),
+                    "material": "MAT_madera",
+                }
+            )
+        if n:
+            self.out.report["door_leaves"] = n
+            self.out.report["assumptions"].append(
+                f"{n} door block(s) outside any wall opening built as closed leaves (40 mm, 2100 mm high), "
+                "hinged where their swing arc is centred"
+            )
+
+    # vegetation (0.7)
+
+    def vegetation(self) -> None:
+        """Every plant the drawing holds, classified by its real size and where it stands, not by its block name:
+        a canopy of VEG_TREE_MM or more is a tree (large from VEG_BIG_TREE_MM), 1-3 m outside the building a
+        shrub, inside or under 1.2 m a potted plant. A trunk block inside a canopy is that tree's trunk (dropped);
+        a lone trunk is a tree of VEG_TRUNK_CANOPY_MM. Each gets a generic library key in `model` (VEG_*), so the
+        map holds one model per kind instead of one per block name."""
+        slab = Polygon(self.out.slabs[0]["outline"]) if self.out.slabs else None
+        # a detailed block of a known kind (a guitar, a piano) is drawn with many short segments too: only a
+        # block of no known kind is read as vegetation by its drawing
+        veg = [
+            o
+            for o in self.out.objects
+            if o.get("category") in ("tree", "plant")
+            or (
+                o["id"] in self.organic
+                and o.get("category") in ("furniture", "fixed")
+                and (_size(o) >= VEG_TREE_MM or _has_token(o.get("layer", ""), ("VEGET", "PLANT", "PAISAJ", "JARDIN")))
+            )
+        ]
+        if not veg:
+            return
+        shapes = {o["id"]: Polygon(o["outline"]) for o in veg}
+        kinds: Counter[str] = Counter()
+        drop: set[str] = set()
+        for o in veg:
+            poly = shapes[o["id"]]
+            minx, miny, maxx, maxy = poly.bounds
+            size = max(maxx - minx, maxy - miny)
+            c = poly.centroid
+            if TRUNK.search(o["name"]) and size < 1000:
+                others = [q for q in veg if q is not o and not TRUNK.search(q["name"])]
+                if any(shapes[q["id"]].contains(c) for q in others):
+                    drop.add(o["id"])
+                    continue
+                r = VEG_TRUNK_CANOPY_MM / 2.0
+                o["outline"] = _ring(Point(c.x, c.y).buffer(r, 24), tol=5.0) or o["outline"]
+                o["at"] = [_r(c.x), _r(c.y)]
+                o["box"] = [-r, -r, r, r]
+                o["rotation"] = 0.0
+                size = VEG_TRUNK_CANOPY_MM
+            outside = slab is not None and not slab.buffer(-300).contains(c)
+            if PALM.search(o["name"]):
+                kind, h = "VEG_PALMERA", 6000.0
+            elif size >= VEG_TREE_MM:
+                kind, h = ("VEG_ARBOL_GRANDE", 9000.0) if size >= VEG_BIG_TREE_MM else ("VEG_ARBOL_MEDIANO", 6000.0)
+            elif size >= 1000.0 and outside:
+                kind, h = "VEG_ARBUSTO", 1300.0
+            elif size >= 1000.0:
+                kind, h = "VEG_MACETA_GRANDE", 1700.0
+            else:
+                kind, h = "VEG_MACETA_CHICA", 800.0
+            tree = kind.startswith("VEG_ARBOL") or kind == "VEG_PALMERA"
+            o.update(model=kind, category="tree" if tree else "plant", height=h, z=0.0)
+            kinds[kind] += 1
+        self.out.objects = [o for o in self.out.objects if o["id"] not in drop]
+        self.out.report["vegetation"] = dict(kinds.most_common())
+        self.out.report["assumptions"].append(
+            f"vegetation by size and place, not block name: canopy {VEG_TREE_MM / 1000:g} m or more a tree, 1-3 m "
+            f"outside the building a shrub, else a potted plant ({', '.join(f'{k} {v}' for k, v in kinds.items())}); "
+            f"{len(drop)} trunk block(s) inside a canopy merged into their tree"
+        )
+
+    # built-in and loose furniture, by what stands around it (0.7)
+
+    def furnish(self) -> None:
+        """Linework pieces read by their shape and neighbours: a small round piece is a stool (450); a piece with
+        two or more seats around it is a table (750) whatever its layer; a counter (900) stays one only when it
+        stands against a wall or holds a sink or a hob, else it is a table."""
+        pieces = [o for o in self.out.objects if o["id"].startswith("F") and o.get("category") != "rug"]
+        if not pieces:
+            return
+        seats = [Polygon(o["outline"]).centroid for o in self.out.objects if o.get("category") in SEATS]
+        n_stool = 0
+        for o in pieces:
+            poly = Polygon(o["outline"])
+            per = poly.length or 1.0
+            roundness = 4 * math.pi * poly.area / (per * per)
+            minx, miny, maxx, maxy = poly.bounds
+            if poly.area <= 0.3e6 and roundness > 0.7 and max(maxx - minx, maxy - miny) <= 600.0:
+                o.update(name="MOBILIARIO_BANQUETA", category="stool", height=450.0, material="MAT_madera")
+                seats.append(poly.centroid)
+                n_stool += 1
+        walls = self._wall_bands()
+        kitchen = [
+            Polygon(o["outline"]) for o in self.out.objects if o.get("category") in ("kitchen", "basin", "appliance")
+        ]
+        n_table = n_counter = n_bed = 0
+        blocks = [Polygon(o["outline"]) for o in self.out.objects if not o["id"].startswith("F")]
+        drop: set[str] = set()
+        for o in pieces:
+            if o.get("category") == "stool":
+                continue
+            poly = Polygon(o["outline"])
+            # linework drawn around a block that fills most of it (a bed's outline, a fridge's niche) is that
+            # block's own outline, not a second piece of furniture
+            if any(poly.contains(b.centroid) and b.area >= 0.4 * poly.area for b in blocks):
+                drop.add(o["id"])
+                continue
+            poly = Polygon(o["outline"])
+            around = sum(1 for p in seats if not poly.contains(p) and poly.distance(p) <= SEAT_REACH_MM)
+            width = poly.area / max(_long_side(poly), 1.0)
+            long_side = _long_side(poly)
+            rectish = poly.area >= 0.85 * poly.minimum_rotated_rectangle.area
+            if (
+                o.get("category") == "table"
+                and around < 2
+                and rectish
+                and 1850.0 <= long_side <= 2250.0
+                and 850.0 <= width <= 2000.0
+            ):
+                # a bed drawn as linework (a rectangle and its blanket), not a table
+                o.update(name="MOBILIARIO_CAMA", category="bed", height=500.0, material="MAT_mobiliario")
+                n_bed += 1
+                continue
+            if around >= 2 and width >= 450.0:
+                o.update(name="MOBILIARIO_MESA", category="table", height=750.0, material="MAT_madera")
+                n_table += 1
+            elif (
+                o.get("category") == "bench" and width >= 500.0 and walls is not None and poly.distance(walls) <= 150.0
+            ):
+                # 50 cm or deeper against a wall: a counter (kitchen and vanity tops are 60 deep), not a bench
+                o.update(name="MOBILIARIO_FIJO_MESADA", category="counter", height=900.0, material="MAT_mobiliario")
+                n_counter += 1
+            elif o.get("category") == "counter":
+                holds = any(k.intersects(poly.buffer(100)) for k in kitchen)
+                against = walls is not None and poly.distance(walls) <= 150.0
+                if holds or against:
+                    n_counter += 1
+                else:
+                    o.update(name="MOBILIARIO_MESA", category="table", height=750.0, material="MAT_madera")
+                    n_table += 1
+        self.out.objects = [o for o in self.out.objects if o["id"] not in drop]
+        # a basin, a sink or a hob standing on a counter sits in its top; one with no counter under it keeps its
+        # wall-hung height
+        tops = [(Polygon(o["outline"]), o) for o in self.out.objects if o.get("category") in ("counter", "table")]
+        for o in self.out.objects:
+            if o.get("category") not in ("basin", "kitchen"):
+                continue
+            c = Polygon(o["outline"]).centroid
+            under = next((t for poly, t in tops if poly.contains(c)), None)
+            if under is not None:
+                if under.get("category") == "table":  # a table holding a basin is a vanity counter
+                    under.update(name="MOBILIARIO_FIJO_MESADA", category="counter", height=900.0)
+                o["z"] = max(0.0, under["height"] - (180.0 if o["category"] == "basin" else 0.0))
+            elif o["category"] == "basin":
+                o["z"] = 400.0  # wall-hung: its rim near 850 mm
+            else:
+                poly = Polygon(o["outline"])
+                minx, miny, maxx, maxy = poly.bounds
+                if max(maxx - minx, maxy - miny) < 700.0:  # a hob or a sink on a counter the drawing leaves out
+                    o["z"] = 900.0
+        self.out.report["furniture_linework"] = {
+            "stools": n_stool,
+            "tables": n_table,
+            "counters": n_counter,
+            "beds": n_bed,
+        }
 
     def _local_box(self, e: Any) -> list[float] | None:
         """The block's footprint in its own axes (scaled by the insert's x/y scale, mm): [xmin, ymin, xmax, ymax]
@@ -633,6 +911,64 @@ def underlay_segments(
 
 
 # --- helpers --------------------------------------------------------------------------------
+
+
+def _organic(segs: list[tuple[Vec, Vec, str]], size: float) -> bool:
+    """A block drawn as vegetation: many segments, most of them short against its size (leaves, a canopy)."""
+    if len(segs) < 80 or size <= 0:
+        return False
+    lengths = sorted(math.dist(a, b) for a, b, _ in segs)
+    return lengths[len(lengths) // 2] <= 0.03 * size
+
+
+def _closed_leaf(e: Any) -> tuple[Vec, Vec] | None:
+    """(hinge, closed end) of a door INSERT in drawing units: the largest swing arc in the block, its end away
+    from the drawn leaf. None when the block has no arc."""
+    arcs, lines = [], []
+    try:
+        for v in e.virtual_entities():
+            t = v.dxftype()
+            if t == "ARC":
+                arcs.append(v)
+            elif t == "LINE":
+                lines.append(((v.dxf.start.x, v.dxf.start.y), (v.dxf.end.x, v.dxf.end.y)))
+            elif t in ("LWPOLYLINE", "POLYLINE"):
+                for sub in v.virtual_entities():
+                    if sub.dxftype() == "LINE":
+                        lines.append(((sub.dxf.start.x, sub.dxf.start.y), (sub.dxf.end.x, sub.dxf.end.y)))
+                    elif sub.dxftype() == "ARC":
+                        arcs.append(sub)
+    except Exception:
+        return None
+    if not arcs:
+        return None
+    arc = max(arcs, key=lambda a: a.dxf.radius)
+    r = arc.dxf.radius
+    # in world coordinates: a mirrored insert gives arcs whose extrusion points down (OCS x mirrored)
+    centre = arc.ocs().to_wcs(arc.dxf.center)
+    c = (centre.x, centre.y)
+    ends = [(p.x, p.y) for p in (arc.start_point, arc.end_point)]
+
+    def lines_at(p: Vec) -> int:
+        reach = 0.08 * r
+        return sum(1 for a, b in lines if min(math.dist(p, a), math.dist(p, b)) <= reach)
+
+    # the open leaf is a thin rectangle drawn out to one arc end (two or three lines meet there); a threshold or a
+    # jamb line reaching the other end is a single line: the closed position is the end with fewer lines
+    counts = [lines_at(p) for p in ends]
+    open_end = 0 if counts[0] >= counts[1] else 1
+    return c, ends[1 - open_end]
+
+
+def _size(o: dict[str, Any]) -> float:
+    xs = [p[0] for p in o["outline"]]
+    ys = [p[1] for p in o["outline"]]
+    return max(max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _long_side(poly: Polygon) -> float:
+    xy = list(poly.minimum_rotated_rectangle.exterior.coords)
+    return max(math.dist(xy[0], xy[1]), math.dist(xy[1], xy[2]))
 
 
 def _category(name: str, layer: str) -> tuple[str, float, float]:
