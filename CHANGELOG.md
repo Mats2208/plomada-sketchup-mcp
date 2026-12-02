@@ -47,6 +47,14 @@ side by side, glazed façades, 137 column blocks, ~600 furniture blocks, built-i
   chairs mirrored in the drawing face their desk too (47 of 100 classroom chairs in the test project).
 - Tables and desks without a library model are a 25 mm top on black tube sled frames in their own axes, not
   boxes; a linework piece holding a plant is an 800 mm planter.
+- Linework pieces with nobody at them read as benches when long and narrow, or when built around a column.
+- `stack_storeys` also drops, on every floor but the ground one, objects outside all of that floor's slabs
+  (context a sheet redraws around each plan).
+
+### Known issue
+- A build stopped mid-job leaves the units it committed without their storey attribute (the stamp is its last
+  unit); they stay where they were when the floors are stacked. Remove them (Plomada entities with no `storey`)
+  before stacking. The guid fix above makes such stops rare.
 - Slab `top_offset` up to 6 m (was 2 m): mezzanines and galleries as slab records with holes and railings.
 - Inference drops stub walls shorter than their thickness, a column's own faces drawn on the wall layer, and
   walls with a vertex outside the region, each reported.

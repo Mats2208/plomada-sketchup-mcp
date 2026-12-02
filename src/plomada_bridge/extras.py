@@ -764,6 +764,7 @@ class _Extractor:
             Polygon(o["outline"]) for o in self.out.objects if o.get("category") in ("kitchen", "basin", "appliance")
         ]
         n_table = n_counter = n_bed = 0
+        cols = [Polygon(c["outline"]) for c in self.out.columns if c.get("outline")]
         # a plant's outline is not drawn around it: what surrounds a plant is its planter (kept, see below)
         blocks = [
             Polygon(o["outline"])
@@ -795,6 +796,14 @@ class _Extractor:
                 # a bed drawn as linework (a rectangle and its blanket), not a table
                 o.update(name="MOBILIARIO_CAMA", category="bed", height=500.0, material="MAT_mobiliario")
                 n_bed += 1
+                continue
+            if around == 0 and o.get("category") in ("table", "counter") and any(poly.intersects(c) for c in cols):
+                # built around or through a column, with nobody sitting at it: a bench around the column
+                o.update(name="MOBILIARIO_BANCO", category="bench", height=450.0, material="MAT_madera")
+                continue
+            if o.get("category") == "table" and around == 0 and width < FIXED_BENCH_WIDTH and long_side >= 1500.0:
+                # long, narrow and nobody sitting at it: a bench, not a table
+                o.update(name="MOBILIARIO_BANCO", category="bench", height=450.0, material="MAT_madera")
                 continue
             if around >= 2 and width >= 450.0:
                 o.update(name="MOBILIARIO_MESA", category="table", height=750.0, material="MAT_madera")

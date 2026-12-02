@@ -34,7 +34,13 @@ module Plomada
           ["stack #{m['storey']}", lambda {
             ents = Storeys.entities(model, m['storey'])
             unless m['storey'] == site
-              doomed = ents.select { |e| SU.kind(e) == 'object' && site_plant?(e) }
+              # the site's plants, and anything a floor's sheet draws outside every slab of that floor
+              # (context: the garden, the trees of the street), would float in a building
+              floor = Geom::BoundingBox.new
+              ents.each { |e| floor.add(e.bounds) if SU.kind(e) == 'slab' }
+              doomed = ents.select do |e|
+                SU.kind(e) == 'object' && (site_plant?(e) || (!floor.empty? && !over?(floor, e.bounds.center)))
+              end
               unless doomed.empty?
                 model.entities.erase_entities(doomed)
                 state[:dropped] += doomed.size
@@ -60,6 +66,10 @@ module Plomada
           { 'storeys' => moves.size, 'entities_moved' => state[:moved], 'copies' => state[:copies],
             'site_plants_removed' => state[:dropped] }
         end
+      end
+
+      def over?(box, pt, grow = 300.0.mm)
+        pt.x.between?(box.min.x - grow, box.max.x + grow) && pt.y.between?(box.min.y - grow, box.max.y + grow)
       end
 
       def site_plant?(e)
