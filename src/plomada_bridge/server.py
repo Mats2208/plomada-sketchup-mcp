@@ -28,7 +28,8 @@ from .connection import SketchUpClient
 from .dxf import DxfPlanError, load_drawing, read_plan
 from .dxfwrite import build_doc, write_plan
 from .errors import NOT_RESPONDING, BridgeError, NotResponding, describe
-from .infer import InferError, InferOptions, LayerRoles, infer_plan
+from .extras import check_region, in_region, underlay_segments
+from .infer import UNIT_MM, InferError, InferOptions, LayerRoles, infer_plan
 from .models import (
     ELEVATION_MAX_MM,
     ELEVATION_MIN_MM,
@@ -38,6 +39,7 @@ from .models import (
     DrawingSection,
     EdgeBand,
     Furniture,
+    Object,
     Opening,
     Plan,
     Planter,
@@ -53,6 +55,7 @@ from .models import (
     describe_error,
 )
 from .preview import PreviewError, render, save
+from .repair import MAX_REPAIRS, repair_overlap
 from .revit_plan import HORIZUN_SCHEMA_VERSION, RevitStorey, plan_to_revit
 
 INSTRUCTIONS = """\
@@ -172,6 +175,14 @@ class PlanInput(BaseModel):
     planters: Annotated[list[Planter], Field(default_factory=list, description="curbed soil, planted from the library")]
     pools: Annotated[list[Pool], Field(default_factory=list, description="recessed or raised pools, any storey")]
     ramps: Annotated[list[Ramp], Field(default_factory=list, description="ramps from z_start to z_end, at most 20 %")]
+    objects: Annotated[
+        list[Object],
+        Field(
+            default_factory=list,
+            description="0.7: drawing blocks where they are drawn (seats, desks, WCs...): library model by name, "
+            "else the outline extruded",
+        ),
+    ]
     site_on_ground: Annotated[bool, Field(description="place this plan's site at ground_level_mm itself")] = False
 
 
@@ -281,6 +292,34 @@ def slab_fields(**fields: Any) -> dict[str, Any]:
             value = value.model_dump() if value is not False else None
         out[key] = value
     return out
+
+
+async def build_repaired(
+    b: Bridge, wire: dict[str, Any], opts: dict[str, Any], ctx: Context | None, deadline_ms: int | None
+) -> dict[str, Any]:
+    """build_plan, fixing each junction SketchUp refuses (repair.py) and trying again. A refusal leaves the model
+    untouched (the plan is solved before anything is built), so a retry is safe."""
+    repairs: list[str] = []
+    for _ in range(MAX_REPAIRS + 1):
+        try:
+            result = await b.mutate("build_plan", "build_plan", {"plan": wire, "options": opts}, ctx, deadline_ms)
+        except ToolError as exc:
+            fixed = repair_overlap(wire, str(exc)) if "-32004" in str(exc) else None
+            if fixed is None:
+                if repairs:
+                    raise ToolError(f"{exc} (after {len(repairs)} repairs: {'; '.join(repairs)})") from None
+                raise
+            wire, how = fixed
+            repairs.append(how)
+            continue
+        if isinstance(result, dict):
+            result["repairs"] = repairs
+            if repairs:
+                result["plan_repaired"] = wire
+        return result
+    raise ToolError(
+        f"build_plan refused its input (-32004): still refused after {MAX_REPAIRS} repairs: {'; '.join(repairs)}"
+    )
 
 
 def with_storey(params: dict[str, Any], storey: str | None) -> dict[str, Any]:
@@ -416,6 +455,20 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
         door_height: Annotated[float, Field(gt=0, le=10_000, description="mm, every inferred door")] = 2100.0,
         window_sill: Annotated[float, Field(ge=0, le=10_000, description="mm, every inferred window")] = 900.0,
         window_height: Annotated[float, Field(gt=0, le=10_000, description="mm, every inferred window")] = 1200.0,
+        region: Annotated[
+            tuple[float, float, float, float] | None,
+            Field(
+                description="[xmin, ymin, xmax, ymax] in DRAWING units: read only the entities whose centre is inside, "
+                "for a sheet that holds several plans side by side; coordinates stay those of the drawing"
+            ),
+        ] = None,
+        extras: Annotated[
+            bool,
+            Field(
+                description="0.7: also infer columns (column layers or blocks), glazing outside the walls as curtain "
+                "walls, every furniture/sanitary/equipment block as an object where it is drawn, and the floor slab"
+            ),
+        ] = True,
     ) -> dict[str, Any]:
         """Infers a DRAFT plan from an ordinary architectural DXF (an architect's drawing or any AutoCAD
         linework: walls as parallel lines, outlines or hatches, doors as leaf and swing arc or blocks, windows
@@ -425,6 +478,10 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
         listed gap or issue), then call build_plan; never build a plan with unresolved report items without
         telling the user. A DXF with ACADMCP_ARCH or PLOMADA records goes to build_from_autocad instead. Reads
         the file only; SketchUp is not involved."""
+        try:
+            region = check_region(region)
+        except ValueError as exc:
+            raise ToolError(f"plan_from_dxf refused its input (-32004): {exc}. Fix it and call again.") from None
         if thickness_min >= thickness_max:
             raise ToolError(
                 f"plan_from_dxf refused its input (-32004): thickness_min {thickness_min:g} must be below "
@@ -439,6 +496,8 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
             door_height=door_height,
             window_sill=window_sill,
             window_height=window_height,
+            region=region,
+            extras=extras,
         )
         try:
             result = await asyncio.to_thread(infer_plan, path, opts)
@@ -564,6 +623,14 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
         ] = "library",
         ground_level_mm: GroundLevel = None,
         deadline_ms: DeadlineMs = cfg.default_deadline_ms,
+        repair: Annotated[
+            bool,
+            Field(
+                description="0.7: when SketchUp refuses an ambiguous junction (two walls overlapping, a stub too short "
+                "for its joints), move the wall end onto the other's axis (or drop the stub) and retry; every fix is "
+                "listed in the result's repairs. For plans inferred from real drawings"
+            ),
+        ] = False,
     ) -> dict[str, Any]:
         """Builds a house from plan JSON (the same records build_from_autocad reads from a DXF), as one undo step."""
         try:
@@ -572,8 +639,14 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
             raise ToolError(
                 f"build_plan refused its input (-32004): {describe_error(exc, 'plan')}. Fix it and call again."
             ) from None
+        wire = checked.to_wire()
+        opts = build_options(
+            storey_height, slab, roof, overhang, replace, storey, elevation, library_path, furniture, ground_level_mm
+        )
+        if repair:
+            return await build_repaired(b, wire, opts, ctx, deadline_ms)
         params = {
-            "plan": checked.to_wire(),
+            "plan": wire,
             "options": build_options(
                 storey_height,
                 slab,
@@ -761,6 +834,92 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
         built, its top at the underside of the ground-floor slab, with a hole under each building."""
         params = {"margin": margin, "thickness": thickness, "material": material}
         return await b.mutate("add_terrain", "add_terrain", params, ctx)
+
+    @mcp.tool(annotations=_mut(destructive=False, idempotent=True))
+    @exact_errors
+    async def save_model(
+        path: Annotated[
+            str | None, Field(description="a .skp path to save as; default the model's own file (it must have one)")
+        ] = None,
+        purge: Annotated[bool, Field(description="purge unused components, materials, styles and tags first")] = True,
+    ) -> dict[str, Any]:
+        """0.7: saves the model without any dialog: purges what is unused first (SketchUp 2025 otherwise asks
+        "Purge Unused?" and the modal blocks Plomada), and saves outside any undo operation. Use it instead of
+        execute_ruby; File > Save dialogs freeze the bridge."""
+        params: dict[str, Any] = {"purge": purge}
+        if path is not None:
+            params["path"] = path
+        await b.read("save_model", "save_model", params)
+        for _ in range(60):  # the save runs on SketchUp's next idle tick
+            await asyncio.sleep(0.5)
+            info = await b.read("save_model", "model_info", {})
+            if isinstance(info, dict) and not info.get("modified", True):
+                return {"saved": True, "path": info.get("path"), "purged": purge}
+        raise ToolError("save_model: SketchUp did not finish saving in 30 s; check for a dialog in SketchUp")
+
+    @mcp.tool(annotations=_mut(destructive=True, idempotent=True))
+    @exact_errors
+    async def add_underlay(
+        ctx: Context,
+        dxf_path: Annotated[str, Field(min_length=1, description="the DXF or DWG to lay flat under the model")],
+        name: Annotated[
+            str, Field(pattern=STOREY_PATTERN, description="the underlay's name; the group is <name>_calco")
+        ] = "N00",
+        region: Annotated[
+            tuple[float, float, float, float] | None,
+            Field(description="[xmin, ymin, xmax, ymax] in drawing units: only the entities whose centre is inside"),
+        ] = None,
+        units: Annotated[
+            Literal["auto", "mm", "cm", "dm", "m", "in", "ft"],
+            Field(description="drawing units; auto reads $INSUNITS (mm when it is missing)"),
+        ] = "auto",
+        skip_layers: Annotated[
+            list[str] | None,
+            Field(description="layers left out, case-insensitive, * wildcards (e.g. ['*EJES*', '*COTA*'])"),
+        ] = None,
+        z: Annotated[float, Field(ge=-100_000, le=100_000, description="mm: height of the lines")] = 5.0,
+        offset: Annotated[
+            tuple[float, float] | None, Field(description="[dx, dy] mm added to every point")
+        ] = None,
+    ) -> dict[str, Any]:
+        """0.7: lays the CAD drawing itself flat in the model, as edges in group <name>_calco on tag
+        Referencia_CAD (blocks exploded, curves flattened, hatches as their boundaries), so the 3D stands on its
+        2D plan the way an architect works. Replaces an underlay of the same name. Hide it with the tag."""
+        try:
+            region = check_region(region)
+        except ValueError as exc:
+            raise ToolError(f"add_underlay refused its input (-32004): {exc}. Fix it and call again.") from None
+
+        def read() -> tuple[list[list[float]], dict[str, int], float]:
+            doc = load_drawing(Path(dxf_path))
+            if units == "auto":
+                from .infer import INSUNITS
+
+                unit = INSUNITS.get(int(doc.header.get("$INSUNITS", 0) or 0), "mm")
+            else:
+                unit = units
+            k = UNIT_MM[unit]
+            ents = [e for e in doc.modelspace() if in_region(e, region)]
+            segs, per_layer = underlay_segments(ents, k, skip_layers)
+            if offset is not None:
+                segs = [[a + offset[0], b + offset[1], c + offset[0], d + offset[1]] for a, b, c, d in segs]
+            return segs, dict(per_layer.most_common()), k
+
+        try:
+            segs, per_layer, k = await asyncio.to_thread(read)
+        except (DxfPlanError, OSError) as exc:
+            raise ToolError(f"add_underlay refused its input (-32004): {exc}. Fix it and call again.") from None
+        if not segs:
+            raise ToolError(
+                "add_underlay refused its input (-32004): no linework in the drawing (or in the region, or every "
+                "layer skipped). Fix it and call again."
+            )
+        params = {"name": name, "z": z, "segments": segs}
+        result = await b.mutate("add_underlay", "add_underlay", params, ctx, deadline_ms=300_000)
+        if isinstance(result, dict):
+            result["layers"] = per_layer
+            result["scale_to_mm"] = k
+        return result
 
     @mcp.tool(annotations=_mut(destructive=True, idempotent=True))
     @exact_errors

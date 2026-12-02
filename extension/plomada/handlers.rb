@@ -8,6 +8,7 @@ require_relative 'su/edit'
 require_relative 'su/tools'
 require_relative 'su/drawings'
 require_relative 'su/library_prep'
+require_relative 'su/objects'
 
 module Plomada
   # The wire methods the bridge calls. Reads answer within the tick; jobs run
@@ -30,6 +31,7 @@ module Plomada
         SU::PlanReader.read(ctx.model, p['storey'].nil? ? nil : SU::Storeys.resolve(ctx.model, p['storey']))
       end
       r.read('capture_view', exclusive: true) { |p, ctx| SU::Capture.capture(ctx.model, p) }
+      r.read('save_model', exclusive: true) { |p, ctx| SU::Saver.schedule(ctx.model, p) }
     end
 
     def install_jobs(r)
@@ -45,6 +47,7 @@ module Plomada
       r.job('set_slab') { |p, ctx| SU::Edit.set_slab(p, ctx) }
       r.job('add_roof') { |p, ctx| SU::Edit.add_roof(p, ctx) }
       r.job('add_terrain') { |p, ctx| SU::Edit.add_terrain(p, ctx) }
+      r.job('add_underlay') { |p, ctx| SU::Underlay.job(p, ctx) }
       r.job('set_material') { |p, ctx| SU::Edit.set_material(p, ctx) }
       r.job('create_scene') { |p, ctx| SU::Scenes.create(p, ctx) }
       r.job('auto_scenes') { |p, ctx| SU::Scenes.auto(p, ctx) }

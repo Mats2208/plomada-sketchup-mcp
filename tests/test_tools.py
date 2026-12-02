@@ -34,7 +34,9 @@ def test_tool_list_and_annotations(run, tmp_path):
         return (await client.list_tools()).tools
 
     tools = {t.name: t for t in run(_session(FakeExtension(), tmp_path, body))}
-    assert len(tools) == 34
+    assert len(tools) == 36  # 0.7: add_underlay, save_model
+    assert tools["save_model"].annotations.destructive_hint is False
+    assert tools["add_underlay"].annotations.read_only_hint is False
     for name in (
         "status",
         "model_info",

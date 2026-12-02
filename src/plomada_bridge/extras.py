@@ -1,0 +1,715 @@
+"""What an architect's drawing holds besides walls (0.7): columns, glazing, the floor slab, every
+furniture block placed where it is drawn, and the drawing itself as a flat reference (the underlay).
+
+plan_from_dxf(extras=true) adds these to the inferred plan:
+
+- columns: INSERTs, closed polylines, circles and hatches on column layers (or blocks named COLUMNA,
+  COLUMN, PILAR...) become Column records with their exact outline;
+- curtain_walls: glazing linework (window layers) that does not sit in a wall becomes straight curtain
+  walls, parallel glass lines (a frame drawn as 2 or 3 lines) read as one;
+- objects: every furniture, sanitary or equipment block becomes an Object record carrying its block name,
+  insert point, rotation, local footprint box and outline, with a height and base guessed from its name
+  (BUTACA, SILLA, MESA, ROPERO, WC...) or its layer. The extension places the library model mapped to the
+  block name, scaled into the footprint, or extrudes the outline;
+- slabs: one floor slab around everything built.
+
+underlay_segments() flattens the drawing (blocks exploded, hatches as their boundaries) for add_underlay.
+
+Everything here works in drawing units until the caller scales by k (to mm).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import itertools
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any
+
+from ezdxf import bbox as ezbbox
+from ezdxf import path as ezpath
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+from shapely.ops import polygonize, unary_union
+
+Vec = tuple[float, float]
+Region = tuple[float, float, float, float]
+
+FLATTEN = 0.002  # max sagitta when flattening, in drawing-unit fractions of a metre-ish drawing (scaled by k)
+GLASS_MIN_MM = 300.0  # glazing pieces shorter than this are frame ticks, not glass
+GLASS_BAND_MM = 160.0  # parallel glass lines this close are one curtain wall
+GLASS_JOIN_MM = 250.0  # collinear glass pieces this close along their line join
+GLASS_ANGLE = math.radians(1.0)
+SLAB_CLOSE_MM = 1500.0  # gaps this wide between built things close into one slab
+OBJECT_MIN_MM = 120.0  # blocks smaller than this on both sides are symbols, not objects
+OUTLINE_MAX_VERTS = 48
+FIXED_LAYER = re.compile(r"FIJO|FIXED|BUILT|EMPOTR|MESADA|COUNTER", re.IGNORECASE)
+FIXED_BENCH_WIDTH = 650.0  # mm: narrower built-in pieces are benches
+FIXED_MAX_WIDTH = 2000.0  # mm: wider closed faces are zones or rugs, not furniture
+FIXED_GAP_MM = 15.0  # half the widest hairline gap closed between pieces of built-in furniture
+
+COLUMN_TOKENS = ("COLUMN", "COLUMNA", "PILAR", "PILLAR", "PILOTE", "STRUCT", "ESTRUCT")
+FURNITURE_TOKENS = ("MOBIL", "MUEBLE", "FURN", "EQUIP", "SANIT", "SANR", "ARTEF", "VEGET", "PLANT", "PAISAJ")
+SKIP_BLOCK = re.compile(
+    r"MONO|PERSON|PEOPLE|HUMAN|PEPL|FIGUR|FLECHA|ARROW|NORTE|NORTH|EJE|GRID|CORTE|SECTION|CIRCULO|"
+    r"CTPLN|TITLE|ROTULO|COTA|DIM|LUCES|LIGHT|LAMP|PUERTA|DOOR|VENTANA|WINDOW|ASCENSOR|ELEVATOR|LIFT|"
+    r"ESCALERA|STAIR|ESC\b|^\*",
+    re.IGNORECASE,
+)
+
+# (pattern, category, height mm, base mm): the first match names the object's class. A library map entry
+# under designcenter.<block name> wins over all of this in the extension.
+CATEGORIES: tuple[tuple[re.Pattern[str], str, float, float], ...] = tuple(
+    (re.compile(p, re.IGNORECASE), cat, h, z)
+    for p, cat, h, z in (
+        (r"POTTERY|TORNO|KILN|HORNO", "equipment", 800.0, 0.0),
+        (r"CORTINA|CURTAIN|MAMPARA|PARTITION|BIOMBO", "partition", 2400.0, 0.0),
+        (r"BUTACA|ARMCHAIR|SILLON|SILLÓN|LOVESAC|PUFF|POUF|BEANBAG", "armchair", 850.0, 0.0),
+        (r"SILLA|CHAIR|SEAT|TABURETE|STOOL|BANCO\b|BENCH", "chair", 850.0, 0.0),
+        (r"SOFA|SOFÁ|COUCH", "sofa", 800.0, 0.0),
+        (r"CAMA|BED\b|LITERA", "bed", 500.0, 0.0),
+        (r"ESCRITORIO|DESK|MESA|TABLE|COUNTER|BARRA", "table", 750.0, 0.0),
+        (
+            r"ROPERO|ARMARIO|WARDROBE|CLOSET|PLACARD|ESTANTE|SHELF|LIBRER|BOOKCASE|LADDER|RACK|LOCKER",
+            "storage",
+            2000.0,
+            0.0,
+        ),
+        (r"FRIGOBAR|FRIDGE|HELADERA|REFRIG|NEVERA", "fridge", 850.0, 0.0),
+        (r"MICROONDAS|MICROWAVE", "appliance", 300.0, 900.0),
+        (r"COCINA|STOVE|COOKTOP|ANAFE|MESADA|TARJA|SINK|FREGADERO|PILETA", "kitchen", 900.0, 0.0),
+        (r"INODORO|\bWC\b|TOILET|BIDET|BIDÉ|URINAL|URINARIO|^UR-", "toilet", 420.0, 0.0),
+        (r"LAVAMANOS|LAVATORIO|BACHA|BASIN|LAVABO", "basin", 850.0, 0.0),
+        (r"DUCHA|SHOWER|BAÑERA|BANERA|BATHTUB|TINA|^A\$C7D711B8D$", "shower", 60.0, 0.0),
+        (r"PIANO", "piano", 1000.0, 0.0),
+        (r"GUITAR|BATERIA|DRUM|INSTRUM", "instrument", 1000.0, 0.0),
+        (r"MICROF|MIC\b|ATRIL|STAND", "stand", 1500.0, 0.0),
+        (r"EASEL|CABALLETE", "easel", 1700.0, 0.0),
+        (r"POTTERY|TORNO|WHEEL|KILN|HORNO", "equipment", 800.0, 0.0),
+        (r"CAMERA|CAMARA|PHOTO|FOTOG|STUDIO", "equipment", 1600.0, 0.0),
+        (r"CUADRO|PAINTING|FRAME|PICTURE", "art", 900.0, 1200.0),
+        (r"CORTINA|CURTAIN|MAMPARA|PARTITION|BIOMBO", "partition", 2400.0, 0.0),
+        (r"ARBOL|ÁRBOL|TREE|PALM|PINO|PINE", "tree", 5000.0, 0.0),
+        (r"PLANTA|PLANT|MACETA|POT\b|ARBUSTO|SHRUB|BUSH|FLOR", "plant", 1200.0, 0.0),
+        (r"TRONCO|TRUNK", "tree", 5000.0, 0.0),
+    )
+)
+LAYER_DEFAULTS: tuple[tuple[re.Pattern[str], str, float, float], ...] = (
+    (re.compile(r"FIJO|FIXED|BUILT|EMPOTR|SANIT|SANR|ARTEF", re.IGNORECASE), "fixed", 900.0, 0.0),
+    (re.compile(r"VEGET|PLANT|PAISAJ|LANDSC|ARBOL|TREE", re.IGNORECASE), "plant", 1200.0, 0.0),
+)
+GENERIC = ("furniture", 750.0, 0.0)
+
+
+@dataclass
+class ExtrasOptions:
+    columns: list[str] | None = None  # layer patterns; None finds them by name
+    furniture: list[str] | None = None
+    windows: list[str] | None = None
+    walls: list[str] | None = None
+    ignore: list[str] | None = None
+
+
+@dataclass
+class Extras:
+    columns: list[dict[str, Any]] = field(default_factory=list)
+    curtain_walls: list[dict[str, Any]] = field(default_factory=list)
+    objects: list[dict[str, Any]] = field(default_factory=list)
+    slabs: list[dict[str, Any]] = field(default_factory=list)
+    report: dict[str, Any] = field(default_factory=dict)
+
+
+# --- region -------------------------------------------------------------------------------
+
+
+def entity_centre(e: Any) -> Vec | None:
+    """The centre of an entity's extents in drawing units, or None when it has none."""
+    try:
+        b = ezbbox.extents([e], fast=True)
+    except Exception:  # an entity ezdxf cannot measure stays out of every region
+        return None
+    if not b.has_data:
+        return None
+    return ((b.extmin.x + b.extmax.x) / 2.0, (b.extmin.y + b.extmax.y) / 2.0)
+
+
+def in_region(e: Any, region: Region | None) -> bool:
+    """Whether a top-level entity belongs to the region: its extents' centre lies inside."""
+    if region is None:
+        return True
+    c = entity_centre(e)
+    if c is None:
+        return False
+    x0, y0, x1, y1 = region
+    return x0 <= c[0] <= x1 and y0 <= c[1] <= y1
+
+
+def check_region(region: Any) -> Region | None:
+    if region is None:
+        return None
+    x0, y0, x1, y1 = (float(v) for v in region)
+    if not (x1 > x0 and y1 > y0):
+        raise ValueError(f"region [{x0:g}, {y0:g}, {x1:g}, {y1:g}] must be [xmin, ymin, xmax, ymax] with max > min")
+    return (x0, y0, x1, y1)
+
+
+# --- layer matching -------------------------------------------------------------------------
+
+
+def _match(layer: str, patterns: list[str] | None) -> bool:
+    return bool(patterns) and any(fnmatch.fnmatchcase(layer.upper(), p.upper()) for p in patterns or [])
+
+
+def _has_token(name: str, tokens: tuple[str, ...]) -> bool:
+    up = name.upper()
+    return any(t in up for t in tokens)
+
+
+# --- flattening -----------------------------------------------------------------------------
+
+
+def segments(e: Any, depth: int = 0, parent_layer: str | None = None) -> list[tuple[Vec, Vec, str]]:
+    """Every straight piece of an entity, blocks exploded, curves flattened: (a, b, layer) in drawing units."""
+    kind = e.dxftype()
+    layer = e.dxf.get("layer", "0")
+    if parent_layer is not None and layer == "0":
+        layer = parent_layer
+    out: list[tuple[Vec, Vec, str]] = []
+    if kind == "INSERT":
+        if depth > 8:
+            return out
+        try:
+            children = list(e.virtual_entities())
+        except Exception:
+            return out
+        for ch in children:
+            out.extend(segments(ch, depth + 1, layer))
+        return out
+    if kind == "LINE":
+        a, b = e.dxf.start, e.dxf.end
+        out.append(((float(a.x), float(a.y)), (float(b.x), float(b.y)), layer))
+        return out
+    if kind in ("TEXT", "MTEXT", "ATTRIB", "ATTDEF", "DIMENSION", "POINT", "IMAGE", "VIEWPORT", "WIPEOUT"):
+        return out
+    try:
+        paths = list(ezpath.from_hatch(e)) if kind == "HATCH" else [ezpath.make_path(e)]
+    except Exception:
+        return out
+    for p in paths:
+        try:
+            pts = [(float(q.x), float(q.y)) for q in p.flattening(_sagitta(p))]
+        except Exception:
+            continue
+        for a, b in itertools.pairwise(pts):
+            if a != b:
+                out.append((a, b, layer))
+    return out
+
+
+def _sagitta(p: Any) -> float:
+    try:
+        b = ezbbox.BoundingBox(p.control_vertices())
+        size = max(b.size.x, b.size.y) if b.has_data else 1.0
+    except Exception:
+        size = 1.0
+    return max(size / 400.0, 1e-6)
+
+
+# --- extras ---------------------------------------------------------------------------------
+
+
+class _Extractor:
+    def __init__(self, entities: list[Any], k: float, opts: ExtrasOptions, walls: list[dict[str, Any]]) -> None:
+        self.entities = entities
+        self.k = k
+        self.o = opts
+        self.walls = walls
+        self.out = Extras()
+        self.out.report = {
+            "columns": 0,
+            "curtain_walls": 0,
+            "objects": 0,
+            "slab": False,
+            "object_categories": {},
+            "skipped_blocks": {},
+            "assumptions": [],
+            "issues": [],
+        }
+
+    def mm(self, p: Vec) -> Vec:
+        return (p[0] * self.k, p[1] * self.k)
+
+    # roles
+
+    def is_column_layer(self, layer: str) -> bool:
+        if self.o.columns is not None:
+            return _match(layer, self.o.columns)
+        return _has_token(layer, COLUMN_TOKENS)
+
+    def is_furniture_layer(self, layer: str) -> bool:
+        if self.o.furniture is not None:
+            return _match(layer, self.o.furniture)
+        return _has_token(layer, FURNITURE_TOKENS)
+
+    def is_window_layer(self, layer: str) -> bool:
+        if self.o.windows is not None:
+            return _match(layer, self.o.windows)
+        return _has_token(layer, ("VENTANA", "WINDOW", "GLAZ", "VIDRIO", "CRISTAL", "GLASS"))
+
+    def ignored(self, layer: str) -> bool:
+        return _match(layer, self.o.ignore)
+
+    def run(self) -> Extras:
+        column_ents, glass, objects, fixed, loose = [], [], [], [], []
+        for e in self.entities:
+            layer = e.dxf.get("layer", "0")
+            if self.ignored(layer):
+                continue
+            kind = e.dxftype()
+            name = e.dxf.name if kind == "INSERT" else ""
+            if self.is_column_layer(layer) or (kind == "INSERT" and _has_token(name, COLUMN_TOKENS)):
+                column_ents.append(e)
+            elif self.is_window_layer(layer):
+                glass.extend(segments(e))
+            elif kind == "INSERT" and (self.is_furniture_layer(layer) or _category(name, layer)[0] != "furniture"):
+                objects.append(e)
+            elif kind in (
+                "LINE",
+                "LWPOLYLINE",
+                "POLYLINE",
+                "ARC",
+                "CIRCLE",
+                "SPLINE",
+                "ELLIPSE",
+                "HATCH",
+            ) and self.is_furniture_layer(layer):
+                (fixed if FIXED_LAYER.search(layer) else loose).extend(segments(e))
+        self.columns(column_ents)
+        self.glazing(glass)
+        self.objects(objects)
+        self.fixed(fixed)
+        self.fixed(loose, movable=True)
+        self.slab()
+        rep = self.out.report
+        rep["columns"], rep["curtain_walls"] = len(self.out.columns), len(self.out.curtain_walls)
+        rep["objects"] = len(self.out.objects)
+        return self.out
+
+    # columns
+
+    def columns(self, ents: list[Any]) -> None:
+        shapes = []
+        for e in ents:
+            segs = segments(e)
+            if not segs:
+                continue
+            lines = [LineString([self.mm(a), self.mm(b)]) for a, b, _ in segs]
+            polys = list(polygonize(unary_union(lines)))
+            g = unary_union(polys) if polys else unary_union(lines).convex_hull
+            if g.is_empty or g.area < 100.0:  # under 1 cm²: a symbol
+                continue
+            shapes.append(g.convex_hull if g.geom_type != "Polygon" else Polygon(g.exterior))
+        merged = unary_union(shapes) if shapes else Polygon()
+        for i, poly in enumerate(_polys(merged), start=1):
+            ring = _ring(poly)
+            if ring:
+                self.out.columns.append({"v": 1, "kind": "column", "id": f"C{i}", "outline": ring})
+
+    # glazing
+
+    def _wall_bands(self) -> Any:
+        bands = []
+        for w in self.walls:
+            axis = [(v[0], v[1]) for v in w["axis"]]
+            if w.get("closed"):
+                axis.append(axis[0])
+            if len(axis) >= 2:
+                bands.append(LineString(axis).buffer(w["thickness"] / 2.0 + 30.0, cap_style=2))
+        return unary_union(bands) if bands else None
+
+    def glazing(self, segs: list[tuple[Vec, Vec, str]]) -> None:
+        bands = self._wall_bands()
+        pieces = []
+        for a, b, _ in segs:
+            pa, pb = self.mm(a), self.mm(b)
+            if math.dist(pa, pb) < GLASS_MIN_MM:
+                continue
+            ls = LineString([pa, pb])
+            if bands is not None and bands.contains(ls):
+                continue  # a window in a wall: plan_from_dxf already made it an opening
+            pieces.append((pa, pb))
+        groups: list[dict[str, Any]] = []
+        for pa, pb in pieces:
+            ang = math.atan2(pb[1] - pa[1], pb[0] - pa[0]) % math.pi
+            d = (math.cos(ang), math.sin(ang))
+            n = (-d[1], d[0])
+            off = pa[0] * n[0] + pa[1] * n[1]
+            s0, s1 = sorted((pa[0] * d[0] + pa[1] * d[1], pb[0] * d[0] + pb[1] * d[1]))
+            for g in groups:
+                if abs(_ang_diff(g["ang"], ang)) > GLASS_ANGLE:
+                    continue
+                goff = g["pt"][0] * g["n"][0] + g["pt"][1] * g["n"][1]
+                gs0, gs1 = g["s"]
+                ps0 = pa[0] * g["d"][0] + pa[1] * g["d"][1]
+                ps1 = pb[0] * g["d"][0] + pb[1] * g["d"][1]
+                ps0, ps1 = sorted((ps0, ps1))
+                if (
+                    abs(off * (1 if _dot(n, g["n"]) > 0 else -1) - goff) <= GLASS_BAND_MM
+                    and ps0 <= gs1 + GLASS_JOIN_MM
+                    and ps1 >= gs0 - GLASS_JOIN_MM
+                ):
+                    g["s"] = (min(gs0, ps0), max(gs1, ps1))
+                    g["offs"].append(off * (1 if _dot(n, g["n"]) > 0 else -1))
+                    break
+            else:
+                groups.append({"ang": ang, "d": d, "n": n, "pt": pa, "s": (s0, s1), "offs": [off]})
+        # merging can chain: one more pass joins groups that grew into each other
+        groups = _merge_groups(groups)
+        i = 0
+        for g in groups:
+            s0, s1 = g["s"]
+            if s1 - s0 < 600.0:
+                continue
+            off = (min(g["offs"]) + max(g["offs"])) / 2.0
+            p0 = (g["d"][0] * s0 + g["n"][0] * off, g["d"][1] * s0 + g["n"][1] * off)
+            p1 = (g["d"][0] * s1 + g["n"][0] * off, g["d"][1] * s1 + g["n"][1] * off)
+            i += 1
+            self.out.curtain_walls.append(
+                {
+                    "v": 1,
+                    "kind": "curtain_wall",
+                    "id": f"CW{i}",
+                    "path": [[_r(p0[0]), _r(p0[1])], [_r(p1[0]), _r(p1[1])]],
+                }
+            )
+        if self.out.curtain_walls:
+            self.out.report["assumptions"].append(
+                "glazing outside the walls read as full-height curtain walls (sill 0, head at the storey height, "
+                "mullions every 1200 mm): set sill, head and mullion_spacing where the drawing means a window band"
+            )
+
+    # objects
+
+    def objects(self, ents: list[Any]) -> None:
+        cats: Counter[str] = Counter()
+        skipped: Counter[str] = Counter()
+        n = 0
+        for e in ents:
+            name = e.dxf.name
+            layer = e.dxf.get("layer", "0")
+            if SKIP_BLOCK.search(name):
+                skipped[name] += 1
+                continue
+            segs = segments(e)
+            if not segs:
+                skipped[name] += 1
+                continue
+            pts = [self.mm(p) for a, b, _ in segs for p in (a, b)]
+            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+            if max(xs) - min(xs) < OBJECT_MIN_MM and max(ys) - min(ys) < OBJECT_MIN_MM:
+                skipped[name] += 1
+                continue
+            outline = _outline([LineString([self.mm(a), self.mm(b)]) for a, b, _ in segs])
+            if outline is None:
+                skipped[name] += 1
+                continue
+            cat, height, base = _category(name, layer)
+            box = self._local_box(e)
+            n += 1
+            cats[cat] += 1
+            ins = e.dxf.insert
+            rec: dict[str, Any] = {
+                "v": 1,
+                "kind": "object",
+                "id": f"O{n}",
+                "name": name,
+                "category": cat,
+                "at": [_r(ins.x * self.k), _r(ins.y * self.k)],
+                "rotation": _r(float(e.dxf.rotation) % 360.0),
+                "outline": outline,
+                "height": height,
+                "z": base,
+                "layer": layer,
+            }
+            # a block whose insert point lies far from its own drawing (a base point left at the origin of
+            # another file) keeps only its outline: the model could not be placed by its insert
+            cx = sum(p[0] for p in outline) / len(outline)
+            cy = sum(p[1] for p in outline) / len(outline)
+            if math.dist(rec["at"], (cx, cy)) > 20_000.0:
+                del rec["at"]
+                self.out.report["issues"].append(
+                    f"object {rec['id']} ({name}): its insert point is "
+                    f"{math.dist((ins.x * self.k, ins.y * self.k), (cx, cy)) / 1000:.0f} m "
+                    "from its drawing; placed by outline only (no library model)"
+                )
+            elif box is not None:
+                rec["box"] = box
+            self.out.objects.append(rec)
+        self.out.report["object_categories"] = dict(cats.most_common())
+        self.out.report["skipped_blocks"] = dict(skipped.most_common(30))
+        if self.out.objects:
+            self.out.report["assumptions"].append(
+                "furniture blocks: height and base guessed from the block name or layer (category); without a library "
+                "model mapped to the block name under designcenter, each is its outline extruded to that height"
+            )
+
+    def fixed(self, segs: list[tuple[Vec, Vec, str]], movable: bool = False) -> None:
+        """Built-in furniture drawn as plain linework on a fixed-furniture layer (benches, counters, bars,
+        islands, stepped seats): every closed face of that linework narrower than FIXED_MAX_WIDTH becomes an
+        object; under FIXED_BENCH_WIDTH it is a bench (450 mm), else a counter (900 mm)."""
+        if not segs:
+            return
+        lines = [LineString([self.mm(a), self.mm(b)]) for a, b, _ in segs if a != b]
+        # drawings leave hairline gaps where pieces meet: grow the lines by FIXED_GAP_MM, take the regions they
+        # enclose and grow those back, so a gap under 2 * FIXED_GAP_MM still closes a face
+        ink = unary_union([ln.buffer(FIXED_GAP_MM, cap_style=1, join_style=2) for ln in lines])
+        faces = [Polygon(h).buffer(FIXED_GAP_MM, join_style=2) for p in _polys(ink) for h in p.interiors]
+        faces = [f for f in faces if f.area > 0.05e6]
+        # a piece drawn with an inner edge (a top and its nosing, a planter's rim) nests faces: keep the outer one
+        kept_faces: list[Polygon] = []
+        for f in sorted(faces, key=lambda p: -p.area):
+            if any(k.intersection(f).area > 0.8 * f.area for k in kept_faces):
+                continue
+            kept_faces.append(f)
+        faces = kept_faces
+        n = sum(1 for o in self.out.objects if o["id"].startswith("F"))
+        for f in sorted(faces, key=lambda p: (round(p.bounds[1]), round(p.bounds[0]))):
+            rect = f.minimum_rotated_rectangle
+            xy = list(rect.exterior.coords)
+            sides = sorted((math.dist(xy[0], xy[1]), math.dist(xy[1], xy[2])))
+            width = f.area / max(sides[1], 1.0)  # mean width: a curved bench is narrow though its box is not
+            if width > FIXED_MAX_WIDTH or f.area > 40e6:
+                continue
+            ring = _ring(Polygon(f.exterior), tol=8.0, max_verts=OUTLINE_MAX_VERTS * 2)
+            if ring is None:
+                continue
+            n += 1
+            if movable:  # loose furniture drawn as linework: a table top on legs-height massing
+                if width < 300.0:
+                    n -= 1
+                    continue
+                self.out.objects.append(
+                    {
+                        "v": 1,
+                        "kind": "object",
+                        "id": f"F{n}",
+                        "name": "MOBILIARIO_MESA",
+                        "category": "table",
+                        "outline": ring,
+                        "height": 750.0,
+                        "z": 0.0,
+                        "layer": segs[0][2],
+                        "material": "MAT_madera",
+                    }
+                )
+                continue
+            bench = width < FIXED_BENCH_WIDTH
+            self.out.objects.append(
+                {
+                    "v": 1,
+                    "kind": "object",
+                    "id": f"F{n}",
+                    "name": "MOBILIARIO_FIJO_" + ("BANCO" if bench else "MESADA"),
+                    "category": "bench" if bench else "counter",
+                    "outline": ring,
+                    "height": 450.0 if bench else 900.0,
+                    "z": 0.0,
+                    "layer": segs[0][2],
+                    "material": "MAT_madera" if bench else "MAT_mobiliario",
+                }
+            )
+        if n:
+            self.out.report["assumptions"].append(
+                f"built-in furniture drawn as linework: closed faces under {FIXED_BENCH_WIDTH:g} mm wide are benches "
+                f"(450 mm), up to {FIXED_MAX_WIDTH:g} mm counters (900 mm); wider faces (rugs, zones) are left flat"
+            )
+
+    def _local_box(self, e: Any) -> list[float] | None:
+        """The block's footprint in its own axes (scaled by the insert's x/y scale, mm): [xmin, ymin, xmax, ymax]
+        measured from the insert point before rotation."""
+        try:
+            blk = e.doc.blocks.get(e.dxf.name)
+            b = ezbbox.extents(blk, fast=True)
+        except Exception:
+            return None
+        if not b.has_data:
+            return None
+        sx, sy = float(e.dxf.xscale), float(e.dxf.yscale)
+        base = e.doc.blocks.get(e.dxf.name).block.dxf.base_point
+        xs = sorted(((b.extmin.x - base.x) * sx * self.k, (b.extmax.x - base.x) * sx * self.k))
+        ys = sorted(((b.extmin.y - base.y) * sy * self.k, (b.extmax.y - base.y) * sy * self.k))
+        if xs[1] - xs[0] <= 0 or ys[1] - ys[0] <= 0:
+            return None
+        return [_r(xs[0]), _r(ys[0]), _r(xs[1]), _r(ys[1])]
+
+    # slab
+
+    def slab(self) -> None:
+        parts = []
+        for w in self.walls:
+            axis = [(v[0], v[1]) for v in w["axis"]]
+            if w.get("closed"):
+                axis.append(axis[0])
+            if len(axis) >= 2:
+                parts.append(LineString(axis).buffer(w["thickness"] / 2.0, cap_style=2, join_style=2))
+        for c in self.out.columns:
+            parts.append(Polygon(c["outline"]))
+        for cw in self.out.curtain_walls:
+            parts.append(LineString(cw["path"]).buffer(60.0, cap_style=2))
+        if not parts:
+            return
+        u = unary_union(parts).buffer(SLAB_CLOSE_MM, join_style=2).buffer(-SLAB_CLOSE_MM, join_style=2)
+        polys = sorted(_polys(u), key=lambda p: -p.area)
+        if not polys:
+            return
+        main = Polygon(polys[0].exterior)
+        ring = _ring(main, tol=25.0, max_verts=200)
+        if ring and main.area > 4e6:
+            self.out.slabs.append({"v": 1, "kind": "slab", "id": "LOSA", "outline": ring, "thickness": 150.0})
+            self.out.report["slab"] = True
+            self.out.report["assumptions"].append(
+                f"floor slab: the outline around the walls, columns and glazing with gaps under "
+                f"{SLAB_CLOSE_MM / 1000:g} m closed ({main.area / 1e6:.0f} m²); check it against the drawing"
+            )
+
+
+def extract_extras(entities: list[Any], k: float, opts: ExtrasOptions, walls: list[dict[str, Any]]) -> Extras:
+    """Columns, curtain walls, objects and a slab from the top-level entities (drawing units, k to mm)."""
+    return _Extractor(entities, k, opts, walls).run()
+
+
+def underlay_segments(
+    entities: list[Any], k: float, skip: list[str] | None = None, min_mm: float = 1.0
+) -> tuple[list[list[float]], Counter[str]]:
+    """The drawing flattened for add_underlay: [[x0, y0, x1, y1], ...] in mm, and the count per layer."""
+    out: list[list[float]] = []
+    per_layer: Counter[str] = Counter()
+    seen: set[tuple[int, int, int, int]] = set()
+    for e in entities:
+        layer = e.dxf.get("layer", "0")
+        if skip and _match(layer, skip):
+            continue
+        for a, b, lay in segments(e):
+            if skip and _match(lay, skip):
+                continue
+            x0, y0, x1, y1 = a[0] * k, a[1] * k, b[0] * k, b[1] * k
+            if math.hypot(x1 - x0, y1 - y0) < min_mm:
+                continue
+            key = (round(x0), round(y0), round(x1), round(y1))
+            if key in seen or (key[2], key[3], key[0], key[1]) in seen:
+                continue
+            seen.add(key)
+            out.append([_r(x0), _r(y0), _r(x1), _r(y1)])
+            per_layer[lay] += 1
+    return out, per_layer
+
+
+# --- helpers --------------------------------------------------------------------------------
+
+
+def _category(name: str, layer: str) -> tuple[str, float, float]:
+    for pat, cat, h, z in CATEGORIES:
+        if pat.search(name):
+            return cat, h, z
+    for pat, cat, h, z in LAYER_DEFAULTS:
+        if pat.search(layer):
+            return cat, h, z
+    return GENERIC
+
+
+def _outline(lines: list[LineString]) -> list[list[float]] | None:
+    merged = unary_union(lines)
+    polys = list(polygonize(merged))
+    if polys:
+        g = unary_union(polys)
+        hull = merged.convex_hull
+        # a shape whose closed faces cover little of its hull (an open drawing) reads as its hull
+        g = hull if g.area < 0.5 * hull.area else g
+    else:
+        g = merged.convex_hull
+    polys = sorted(_polys(g), key=lambda p: -p.area)
+    if not polys:
+        return None
+    return _ring(Polygon(polys[0].exterior), tol=8.0, max_verts=OUTLINE_MAX_VERTS)
+
+
+def _polys(g: Any) -> list[Polygon]:
+    if g.is_empty:
+        return []
+    if isinstance(g, Polygon):
+        return [g]
+    if isinstance(g, MultiPolygon):
+        return list(g.geoms)
+    if hasattr(g, "geoms"):
+        return [p for x in g.geoms for p in _polys(x)]
+    return []
+
+
+def _ring(poly: Polygon, tol: float = 2.0, max_verts: int = 200) -> list[list[float]] | None:
+    p = poly
+    t = tol
+    while True:
+        s = p.simplify(t, preserve_topology=True)
+        coords = list(s.exterior.coords)[:-1]
+        if len(coords) <= max_verts or t > 500:
+            break
+        t *= 2
+    if len(coords) < 3 or s.area < 1.0:
+        return None
+    # one vertex per point, no two closer than 1 mm
+    out: list[list[float]] = []
+    for x, y in coords:
+        if out and math.dist(out[-1], (x, y)) < 1.0:
+            continue
+        out.append([_r(x), _r(y)])
+    if len(out) >= 2 and math.dist(out[0], out[-1]) < 1.0:
+        out.pop()
+    return out if len(out) >= 3 else None
+
+
+def _merge_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    changed = True
+    while changed:
+        changed = False
+        out: list[dict[str, Any]] = []
+        for g in groups:
+            for h in out:
+                if abs(_ang_diff(g["ang"], h["ang"])) > GLASS_ANGLE:
+                    continue
+                sign = 1 if _dot(g["n"], h["n"]) > 0 else -1
+                goff = [o * sign for o in g["offs"]]
+                if abs(sum(goff) / len(goff) - sum(h["offs"]) / len(h["offs"])) > GLASS_BAND_MM:
+                    continue
+                gs = sorted((_proj(g, h, g["s"][0]), _proj(g, h, g["s"][1])))
+                if gs[0] <= h["s"][1] + GLASS_JOIN_MM and gs[1] >= h["s"][0] - GLASS_JOIN_MM:
+                    h["s"] = (min(h["s"][0], gs[0]), max(h["s"][1], gs[1]))
+                    h["offs"].extend(goff)
+                    changed = True
+                    break
+            else:
+                out.append(g)
+        groups = out
+    return groups
+
+
+def _proj(g: dict[str, Any], h: dict[str, Any], s: float) -> float:
+    """Station s along g's line, expressed along h's direction."""
+    p = (g["d"][0] * s, g["d"][1] * s)
+    return p[0] * h["d"][0] + p[1] * h["d"][1]
+
+
+def _ang_diff(a: float, b: float) -> float:
+    d = (a - b) % math.pi
+    return min(d, math.pi - d)
+
+
+def _dot(a: Vec, b: Vec) -> float:
+    return a[0] * b[0] + a[1] * b[1]
+
+
+def _r(v: float) -> float:
+    return round(float(v), 1)
+
+
+__all__ = ["Extras", "ExtrasOptions", "Point", "check_region", "extract_extras", "in_region", "underlay_segments"]

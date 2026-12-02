@@ -77,6 +77,13 @@ arc, windows as parallel lines or blocks, and rooms as text.
 4. Tell the user what was inferred and assumed. Then `build_plan(plan, ...)`.
 5. Keep the reviewed plan. `write_plan_dxf` turns it into an exact Plomada drawing for next time.
 
+**0.7 options** (see SKILL.md, "A real architect's sheet"): `region` reads one plan of a sheet that holds
+several (drawing units; the coordinates stay the drawing's, so floors built at `elevation=0` sit side by
+side); `extras=true` (default) adds columns, curtain walls, objects and the slab; `layers.columns` and
+`layers.furniture` name those layers. The report's `extras` lists object categories and skipped blocks
+(people, arrows, door blocks); `dropped` lists stub walls, column faces and walls with a vertex outside the
+region. Build with `repair=true`.
+
 ## D. Prompt only: plan JSON, and prompt → AutoCAD
 
 1. Turn the brief into a PlanInput: walls first, then openings by `offset`, rooms, stairs and the 0.5

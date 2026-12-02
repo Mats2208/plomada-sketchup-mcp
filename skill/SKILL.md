@@ -62,6 +62,37 @@ Every route ends in the same builder. Choose by what you have:
 
 Details, examples and the full layer standard: [reference/routes.md](reference/routes.md).
 
+## A real architect's sheet (0.7)
+
+Students and studios hand over **one DWG with every floor side by side**, walls as plain lines,
+glazed façades, column blocks, furniture blocks and built-in furniture drawn as linework. The 0.7 route
+takes that sheet as it is, floor by floor, **without stacking the floors** (the way the architect wants
+to look at each plan on its own):
+
+1. Find each floor's box in drawing units (the axes, the floor titles, `drawing_info` of an AutoCAD MCP).
+2. `plan_from_dxf(path, region=[xmin, ymin, xmax, ymax], layers={walls, doors, windows, rooms, columns,
+   furniture, ignore}, extras=true)`: walls and openings as before, plus `columns` (exact outlines),
+   `curtain_walls` (glazing outside the walls), `objects` (every furniture block where it is drawn, with
+   its name, insert, rotation and footprint box, and built-in furniture linework as benches, counters and
+   tables) and the floor `slabs`. Walls that are stubs or a column's own faces are dropped and reported.
+3. `build_plan(plan, storey=<floor>, elevation=0, roof="none", repair=true, furniture="library")`: every
+   floor at elevation 0 lands where it is drawn, next to the others. `repair=true` fixes the junctions a real
+   drawing leaves ambiguous (an end 135 mm past an axis, a door running into a corner) and lists each fix in
+   `repairs`.
+4. `add_underlay(path, name=<floor>, region=..., skip_layers=[axes, section lines, people])`: the drawing
+   itself flat under the floor (tag `Referencia_CAD`), so the 3D can be checked line by line against the 2D.
+5. What the drawing only implies (tiered seating drawn as hatch bands, a sunken stage, a mezzanine): measure
+   it and add `slabs` with `top_offset` (one per step) to the plan before building; tell the user.
+6. `save_model()`: never File > Save or `execute_ruby` to save (SketchUp 2025's "Purge Unused?" dialog
+   blocks Plomada).
+
+**Furniture that looks right.** Objects take the library model mapped to their **block name** in
+`mapa_componentes.json` → `designcenter`. Look at the block in its own axes to find its front (where a
+person faces it); models face −y; set `rot` (front −y: 0, +x: 90, +y: 180, −x: 270) so chairs around a round
+table all face its centre. `fit`: `real` (own size, centred in the block), `footprint` (scaled into the
+block), `stretch` (fills the block in plan, keeps its height). Check a crowded room in `capture_view` before
+building every floor. Without a model an object is its outline extruded to the height its category gives.
+
 ## The build loop (one storey)
 
 1. `status`.

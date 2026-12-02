@@ -71,6 +71,7 @@ from ezdxf.document import Drawing
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .dxf import DxfPlanError, load_drawing
+from .extras import ExtrasOptions, extract_extras, in_region
 from .models import Opening, Plan, Room, Wall, describe_error, parse_plan, polyline_length, ring_area
 
 Vec = tuple[float, float]
@@ -122,6 +123,9 @@ NUMBER_TEXT = re.compile(r"^[A-Z]?\d{1,3}[A-Z]?$", re.IGNORECASE)
 DIMENSION_TEXT = re.compile(r"^[\d\s.,x\u00d7/+\-=%:()]+$", re.IGNORECASE)
 
 
+_PROBE_WALL = {"id": "__probe__", "axis": [[0.0, 0.0], [1000.0, 0.0]], "thickness": 100.0}
+
+
 class InferError(ValueError):
     """The DXF cannot be read, or holds nothing that pairs as walls; the message says why."""
 
@@ -136,6 +140,8 @@ class LayerRoles(BaseModel):
     windows: list[str] | None = None
     rooms: list[str] | None = None
     ignore: list[str] | None = None
+    columns: list[str] | None = None
+    furniture: list[str] | None = None
 
 
 UnitName = Literal["auto", "mm", "cm", "dm", "m", "in", "ft"]
@@ -158,6 +164,8 @@ class InferOptions:
     door_height: float = 2100.0
     window_sill: float = 900.0
     window_height: float = 1200.0
+    region: tuple[float, float, float, float] | None = None  # drawing units: one plan of a sheet holding several
+    extras: bool = False  # 0.7: columns, glazing, furniture blocks and the slab too
 
 
 @dataclass
@@ -411,8 +419,12 @@ class _Reader:
     def __init__(self) -> None:
         self.out = _Drawing()
 
-    def read(self, doc: Drawing) -> _Drawing:
+    def read(self, doc: Drawing, region: tuple[float, float, float, float] | None = None) -> _Drawing:
+        self.kept: list[Any] = []
         for e in doc.modelspace():
+            if region is not None and not in_region(e, region):
+                continue
+            self.kept.append(e)
             self.entity(e, None, None, None, 0)
         return self.out
 
@@ -1550,7 +1562,18 @@ class _Inferrer:
         except DxfPlanError as exc:
             raise InferError(str(exc)) from None
         doc = self.doc
-        return _Reader().read(doc)
+        reader = _Reader()
+        dwg = reader.read(doc, self.o.region)
+        self.entities = reader.kept
+        if self.o.region is not None:
+            x0, y0, x1, y1 = self.o.region
+            self.report["region"] = {"box": [x0, y0, x1, y1], "entities": len(self.entities)}
+            if not self.entities:
+                raise InferError(
+                    f"{self.path.name}: nothing has its centre inside region [{x0:g}, {y0:g}, {x1:g}, {y1:g}] "
+                    "(drawing units); check the region against the drawing's coordinates"
+                )
+        return dwg
 
     # 2. roles and units
 
@@ -2425,7 +2448,9 @@ class _Inferrer:
             ],
         }
 
-    def finish(self, walls: list[dict], openings: list[dict], rooms: list[dict]) -> Plan:
+    def finish(
+        self, walls: list[dict], openings: list[dict], rooms: list[dict], extras: dict[str, list[dict]] | None = None
+    ) -> Plan:
         """The plan, every record checked on its own first: one that fails is dropped and reported."""
         kept_walls = []
         for w in walls:
@@ -2457,11 +2482,83 @@ class _Inferrer:
                 kept_rooms.append(r)
             except ValidationError as exc:
                 self.report["dropped"].append({"what": "room", "id": r["id"], "reason": describe_error(exc)})
-        raw = {"walls": kept_walls, "openings": kept_open, "rooms": kept_rooms}
+        raw: dict[str, Any] = {"walls": kept_walls, "openings": kept_open, "rooms": kept_rooms}
+        for key, records in (extras or {}).items():
+            kept: list[dict] = []
+            for rec in records:
+                try:
+                    parse_plan({"walls": kept_walls or [_PROBE_WALL], key: [rec]})
+                    kept.append(rec)
+                except (ValidationError, ValueError) as exc:
+                    reason = describe_error(exc) if isinstance(exc, ValidationError) else str(exc)
+                    self.report["dropped"].append({"what": rec.get("kind", key), "id": rec.get("id"), "reason": reason})
+            if kept:
+                raw[key] = kept
         if not kept_walls:
             self.report["verdict"] = "no walls found"
             raise InferError(self._nothing())
         return parse_plan(raw)
+
+    def extras(self, walls: list[dict[str, Any]]) -> dict[str, list[dict]]:
+        """0.7: columns, curtain walls, objects and the slab from the same entities (see extras.py)."""
+        lay = self.o.layers
+        ign = list(self.report["layers"].get("ignored", []))
+        opts = ExtrasOptions(
+            columns=lay.columns if lay else None,
+            furniture=lay.furniture if lay else None,
+            windows=self.report["layers"].get("windows") or (lay.windows if lay else None),
+            walls=self.report["layers"].get("walls"),
+            ignore=ign or None,
+        )
+        ex = extract_extras(self.entities, self.k, opts, walls)
+        self.report["extras"] = {k: v for k, v in ex.report.items() if k not in ("assumptions", "issues")}
+        self.report["assumptions"].extend(ex.report["assumptions"])
+        self.report["issues"].extend(ex.report["issues"])
+        return {"columns": ex.columns, "curtain_walls": ex.curtain_walls, "objects": ex.objects, "slabs": ex.slabs}
+
+    def prune(self, walls: list[dict[str, Any]], columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """0.7: an architect's drawing draws column faces and stubs on the wall layer too. A wall shorter than
+        its thickness, or lying mostly inside a column, is a piece of that column: dropped and reported (its
+        openings go with it)."""
+        from shapely.geometry import LineString, Polygon
+        from shapely.ops import unary_union
+
+        cols = unary_union([Polygon(c["outline"]).buffer(30.0) for c in columns]) if columns else None
+        kept = []
+        for w in walls:
+            axis = [(v[0], v[1]) for v in w["axis"]] + ([tuple(w["axis"][0][:2])] if w.get("closed") else [])
+            length = polyline_length(w["axis"], bool(w.get("closed")))
+            band = LineString(axis).buffer(w["thickness"] / 2.0, cap_style=2)
+            reason = None
+            far = self._outside(w["axis"])
+            if far is not None:
+                reason = f"vertex {far} lies outside the drawing's extents (a junction solved far away)"
+            elif length < max(w["thickness"], 200.0) and not w.get("closed"):
+                reason = f"{length:.0f} mm long for {w['thickness']:g} mm thick: a stub, not a wall"
+            elif cols is not None and band.area > 0 and band.intersection(cols).area > 0.6 * band.area:
+                reason = "lies inside a column outline: the column's own faces"
+            if reason:
+                self.report["dropped"].append({"what": "wall", "id": w["id"], "axis": w["axis"], "reason": reason})
+            else:
+                kept.append(w)
+        return kept
+
+    def _outside(self, axis: list[list[float]]) -> list[float] | None:
+        """The first axis vertex beyond the region (or the drawing's extents) by more than 5 m, if any."""
+        if self.o.region is not None:
+            x0, y0, x1, y1 = (v * self.k for v in self.o.region)
+        else:
+            from ezdxf import bbox as _bb
+
+            b = _bb.extents(self.entities, fast=True)
+            if not b.has_data:
+                return None
+            x0, y0, x1, y1 = b.extmin.x * self.k, b.extmin.y * self.k, b.extmax.x * self.k, b.extmax.y * self.k
+        m = 5000.0
+        for v in axis:
+            if not (x0 - m <= v[0] <= x1 + m and y0 - m <= v[1] <= y1 + m):
+                return [round(v[0]), round(v[1])]
+        return None
 
     def _nothing(self) -> str:
         layers = self.report["layers"]
@@ -2482,6 +2579,7 @@ class _Inferrer:
         dwg = self.load()
         self.roles(dwg)
         k = self.units(dwg)
+        self.k = k
         dwg.scale(k)
         self.flatten(dwg, k)
         self.geometric_walls(dwg)
@@ -2513,7 +2611,10 @@ class _Inferrer:
         chains = self.resolve(runs, j)
         walls, openings = self.walls(chains)
         rooms = self.rooms(dwg, walls)
-        plan = self.finish(walls, openings, rooms)
+        extras = self.extras(walls) if self.o.extras else None
+        if extras:
+            walls = self.prune(walls, extras["columns"])
+        plan = self.finish(walls, openings, rooms, extras)
         self.unpaired()
         self.summarise(plan, chains, runs, j)
         return InferResult(plan, self.report)
@@ -2589,7 +2690,8 @@ class _Inferrer:
             f"door height {o.door_height:g} mm, window sill {o.window_sill:g} mm and height {o.window_height:g} mm: "
             "a plan does not draw them",
             "every wall is centre-justified on the midline of its faces, material brick, storey height",
-            "furniture, stairs, slabs, roofs and the site are not inferred",
+            "stairs, roofs and the site are not inferred"
+            + ("" if self.o.extras else "; nor furniture, columns, glazing or slabs (extras=false)"),
         ]
         review = []
         if rep["unclassified_gaps"]:

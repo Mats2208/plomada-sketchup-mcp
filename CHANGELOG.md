@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
+Real architects' drawings, tested on a 12-floor student project (a cultural centre: one DWG with every floor
+side by side, glazed façades, 137 column blocks, ~600 furniture blocks, built-in furniture as linework).
+
+### Added
+- `plan_from_dxf(region=...)`: reads one plan of a sheet that holds several; coordinates stay the drawing's, so
+  floors built at `elevation=0` sit side by side instead of stacked.
+- `plan_from_dxf(extras=true)`: columns from column layers or blocks (exact outlines), glazing outside the walls
+  as straight curtain walls (2-3 parallel lines read as one), every furniture/sanitary/equipment block as an
+  `object` (name, insert, rotation, footprint box, outline, a height and base from its name or layer), built-in
+  furniture drawn as linework as benches, counters and tables (hairline gaps closed, nested edges deduplicated),
+  and the floor slab. `layers.columns` and `layers.furniture` map their layers.
+- The `objects` plan record: the library model mapped to the block name (`designcenter`), turned by the map's
+  `rot` into the block's own axes and scaled into its box (`fit` footprint, real or stretch), so chairs around a
+  table face it as drawn; without a model, the outline extruded (trees and plants with trunk or pot).
+- `build_plan(repair=true)`: fixes the junctions a real drawing leaves ambiguous (a wall end past or short of an
+  axis, a door in a corner joint or blocked by a wall meeting it) and lists every fix in `repairs`.
+- `add_underlay`: the CAD drawing flat under the model as edges (tag `Referencia_CAD`), built with
+  EntitiesBuilder (30 000 lines in 0.6 s).
+- `save_model`: purges unused items then saves on SketchUp's idle tick, so SketchUp 2025's "Purge Unused?"
+  dialog never blocks the bridge.
+- Inference drops stub walls shorter than their thickness, a column's own faces drawn on the wall layer, and
+  walls with a vertex outside the region, each reported.
+
 ### Added
 - macOS: install steps in the README, checked live on SketchUp 2026 (26.2), Apple silicon.
 

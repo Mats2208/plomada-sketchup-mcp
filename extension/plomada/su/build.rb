@@ -9,6 +9,7 @@ require_relative 'site'
 require_relative 'railings'
 require_relative 'planters'
 require_relative 'columns'
+require_relative 'objects'
 require_relative 'pools'
 require_relative 'ramps'
 require_relative 'curtain_walls'
@@ -25,7 +26,7 @@ module Plomada
     module Build
       ROOFS = %w[flat gable hip none].freeze
       KINDS_REPLACED = %w[walls opening slab slab_band roof room stair furniture site
-                          column curtain_wall railing planter pool ramp].freeze
+                          column curtain_wall railing planter pool ramp object].freeze
       FURNITURE_MODES = %w[library massing].freeze
       BLONDEL_MM = (600.0..650.0).freeze # 2R + G, comfortable stairs
 
@@ -309,6 +310,11 @@ module Plomada
           ["pool #{r['id']}", -> { add.call(Pools.build(model, storey, r, footing, state[:site_ok])) }]
         end
         units += plan['railings'].map { |r| ["railing #{r['id']}", -> { add.call(Railings.build(model, storey, r, footing)) }] }
+        units += plan['objects'].each_slice(prep[:library] ? 4 : 25).map do |batch|
+          ["objects #{batch.first['id']}-#{batch.last['id']}", lambda {
+            batch.each { |o| add.call(Objects.build(model, storey, o, prep[:library], prep[:warnings])) }
+          }]
+        end
         units + plan['planters'].map do |r|
           ["planter #{r['id']}", -> { add.call(Planters.build(model, storey, r, footing, prep[:library_dir], prep[:warnings])) }]
         end

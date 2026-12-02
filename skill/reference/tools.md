@@ -26,6 +26,12 @@ and they **are not retried automatically**. "Bridge-only" tools run without Sket
 | `revit_batches` *(bridge-only)* | `plan` **or** `dxf_path` **or** `storeys`; `roof` (`flat`); `slab` (true); `template` (`Default_M_ESP.rte`); `rvt_path`; `export_dir`; `exports` | The ordered Horizun Revit MCP calls that rebuild the plan in Revit, plus `not_mapped` and `assumptions`. See [revit.md](revit.md). |
 | `write_plan_dxf` *(bridge-only)* | `plan`, `path` (.dxf / .dwg), `storey`, `storey_height`, `elevation`; `style` (`drawing` / `records` / `layers`, 0.6); `format` (`dxf` / `dwg`, 0.6); `open` (false, 0.6) | Writes the plan as an mm architectural DXF that AutoCAD opens: walls with real arcs and cut faces, doors with swings, windows, room labels, stairs, plus the data layers. `build_from_autocad` reads it back **exactly**. `open=true` opens it in the default app (AutoCAD). `style="layers"` writes the pure layer standard and returns `lost`: whatever it can't carry. |
 
+| `add_underlay` *(0.7)* | `dxf_path`, `name`, `region`, `units`, `skip_layers`, `z` (5), `offset` | The CAD drawing flat as edges in `<name>_calco` (tag `Referencia_CAD`); replaces the one of that name. |
+| `save_model` *(0.7)* | `path`, `purge` (true) | Purges unused items, then saves on SketchUp's idle tick: no dialog. |
+
+`build_plan(repair=true)` (0.7) fixes ambiguous junctions and returns `repairs`; `plan_from_dxf` takes
+`region` and `extras` (0.7).
+
 ## Edit (re-solve from the stored plan)
 
 | Tool | Arguments | Notes |

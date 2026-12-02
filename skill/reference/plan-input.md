@@ -147,6 +147,18 @@ rooms matter.
 - **Models.** With `furniture="library"`, a mapped item becomes the real model from the user's
   component library. An unmapped item, or `furniture="massing"`, becomes a box.
 
+## objects (0.7)
+
+`{id, name, outline, at?, rotation=0, box?, height=750, z=0, category?, layer?, model?, material="MAT_mobiliario"}`
+
+- A block of the drawing standing where it is drawn: `at` and `rotation` are the INSERT's, `box` its
+  footprint `[xmin, ymin, xmax, ymax]` in its own axes from the insert point (mm), `outline` its plan shape.
+- With a library model under `designcenter.<name>` (or `model`) the model is turned by the map's `rot` and
+  scaled into `box` (`fit`: `footprint`, `real` or `stretch`); with only an outline it is centred on it.
+- Without a model: `outline` extruded from `z` to `z + height`; `tree` and `plant` categories get a trunk
+  or pot under the canopy.
+- `plan_from_dxf(extras=true)` writes these for every furniture block and built-in piece.
+
 ## site (ground storey only)
 
 `{objects:[{id, item, at, rotation}], paving:[{id, points}], decks:[...], pools:[{id, points, depth?}], fences:[{id, points, closed, height=1800}]}`

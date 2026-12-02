@@ -27,7 +27,8 @@ module Plomada
     MAX_LENGTH_MM = 1_000_000.0 # 1 km: anything larger is a units mistake
     # The 0.5 record lists, in build order, with their singular kind.
     EXTRA_KINDS = { 'slabs' => 'slab', 'columns' => 'column', 'curtain_walls' => 'curtain_wall',
-                    'railings' => 'railing', 'planters' => 'planter', 'pools' => 'pool', 'ramps' => 'ramp' }.freeze
+                    'railings' => 'railing', 'planters' => 'planter', 'pools' => 'pool', 'ramps' => 'ramp',
+                    'objects' => 'object' }.freeze
 
     module_function
 
@@ -419,6 +420,34 @@ module Plomada
     # A catalogue block placed in the plan (AutoCAD MCP Pro arch_catalogue_insert):
     # item is the catalogue name, at the back-left corner, rotation degrees CCW.
     # An item Plomada has no massing for is kept here and skipped by the build.
+    # 0.7: a drawing block standing where it is drawn (see SU::Objects).
+    def object(raw, path, _config = CONFIG)
+      object!(raw, path)
+      version!(raw, path)
+      id = text(raw['id'], "#{path}.id")
+      out = { 'id' => id, 'name' => text(raw['name'], "#{path}.name"),
+              'outline' => ring(raw['outline'], "#{path}.outline", "object #{id}"),
+              'rotation' => raw['rotation'].nil? ? 0.0 : number(raw['rotation'], "#{path}.rotation"),
+              'height' => raw['height'].nil? ? 750.0 : positive(raw['height'], "#{path}.height"),
+              'z' => raw['z'].nil? ? 0.0 : non_negative(raw['z'], "#{path}.z"),
+              'material' => raw['material'].nil? ? 'MAT_mobiliario' : text(raw['material'], "#{path}.material") }
+      out['at'] = point(raw['at'], "#{path}.at") unless raw['at'].nil?
+      unless raw['box'].nil?
+        box = raw['box']
+        unless box.is_a?(Array) && box.size == 4
+          raise InvalidParams, "#{path}.box must be [xmin, ymin, xmax, ymax], got #{type_name(box)}"
+        end
+
+        box = box.each_with_index.map { |v, i| number(v, "#{path}.box[#{i}]") }
+        raise InvalidParams, "#{path}.box must have max > min" unless box[2] > box[0] && box[3] > box[1]
+        raise InvalidParams, "#{path}.at is required with box" if out['at'].nil?
+
+        out['box'] = box
+      end
+      %w[category layer model].each { |k| out[k] = text(raw[k], "#{path}.#{k}") unless raw[k].nil? }
+      out
+    end
+
     def furniture(raw, path)
       object!(raw, path)
       version!(raw, path)

@@ -609,8 +609,41 @@ class Storey(BaseModel):
         return out
 
 
-# The 0.5 record lists, in the extension's build order.
-EXTRA_LISTS = ("slabs", "columns", "curtain_walls", "railings", "planters", "pools", "ramps")
+class Object(_Record):
+    """0.7: any block of the drawing standing where it is drawn (a seat, a desk, a WC, a piano...): the
+    library model mapped to its name (designcenter section) scaled into its box, else its outline extruded
+    from z to z + height. at and rotation are the INSERT's; box is the block's footprint in its own axes,
+    measured from the insert point before rotation."""
+
+    KIND: ClassVar[str] = "object"
+
+    id: Annotated[str, Field(min_length=1)]
+    name: Annotated[str, Field(min_length=1, description="block name: the library key")]
+    outline: Annotated[list[Vertex], Field(min_length=3, description="closed ring in plan, mm")]
+    at: Point | None = None
+    rotation: Annotated[float, Field(allow_inf_nan=False, description="degrees CCW")] = 0.0
+    box: tuple[float, float, float, float] | None = Field(
+        default=None, description="[xmin, ymin, xmax, ymax] of the block in its own axes, mm"
+    )
+    height: Annotated[float, Field(gt=0, le=20_000, description="mm")] = 750.0
+    z: Annotated[float, Field(ge=0, le=20_000, description="mm above the storey floor")] = 0.0
+    category: str | None = None
+    layer: str | None = None
+    model: str | None = Field(default=None, description="library key to use instead of the block name")
+    material: str = Field(default="MAT_mobiliario", min_length=1)
+
+    @model_validator(mode="after")
+    def _shape(self) -> Object:
+        self.outline = normalize_ring(self.outline, "outline", f"object {self.id}")
+        if self.box is not None and (self.box[2] <= self.box[0] or self.box[3] <= self.box[1]):
+            raise _refuse("box", "must be [xmin, ymin, xmax, ymax] with max > min")
+        if self.box is not None and self.at is None:
+            raise _refuse("at", "is required with box")
+        return self
+
+
+# The 0.5 record lists (0.7 objects), in the extension's build order.
+EXTRA_LISTS = ("slabs", "columns", "curtain_walls", "railings", "planters", "pools", "ramps", "objects")
 
 
 class Plan(BaseModel):
@@ -629,6 +662,7 @@ class Plan(BaseModel):
     planters: list[Planter] = Field(default_factory=list)
     pools: list[Pool] = Field(default_factory=list)
     ramps: list[Ramp] = Field(default_factory=list)
+    objects: list[Object] = Field(default_factory=list)
     site_on_ground: bool = False
     storey: Storey | None = None
 
