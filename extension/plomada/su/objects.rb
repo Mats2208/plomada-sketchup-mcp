@@ -35,6 +35,14 @@ module Plomada
           end
         end
         massing(model, g, rec) if source == 'massing'
+        # An empty group is deleted by SketchUp on its next idle tick, which the job runner reads as someone
+        # else changing the model: never leave one behind.
+        g.entities.grep(Sketchup::Group).each { |sub| sub.erase! if sub.valid? && sub.entities.size.zero? }
+        if g.entities.size.zero?
+          g.erase!
+          warnings << "object #{rec['id']} (#{rec['name']}): its outline builds no faces; skipped"
+          return nil
+        end
         g.name = SU.group_name(storey, "objeto_#{rec['id']}")
         SU.set_attrs(g, 'kind' => 'object', 'id' => rec['id'], 'storey' => storey, 'name' => rec['name'],
                         'source' => source, 'record' => JSON.generate({ 'v' => 1, 'kind' => 'object' }.merge(rec)))

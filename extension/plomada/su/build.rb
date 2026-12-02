@@ -298,7 +298,7 @@ module Plomada
       # planters and pools stand on the slab they name (or the storey floor).
       def part_units(model, plan, prep, state, storey)
         footing = Footing.of(plan)
-        add = ->(g) { state[:groups] << g.name }
+        add = ->(g) { state[:groups] << g.name if g }
         units = plan['columns'].each_slice(8).map do |batch|
           ["columns #{batch.map { |c| c['id'] }.join(', ')}", -> { batch.each { |c| add.call(Columns.build(model, storey, c, prep[:height])) } }]
         end
