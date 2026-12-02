@@ -44,6 +44,7 @@ GLASS_ANGLE = math.radians(1.0)
 SLAB_CLOSE_MM = 1500.0  # gaps this wide between built things close into one slab
 OBJECT_MIN_MM = 120.0  # blocks smaller than this on both sides are symbols, not objects
 OUTLINE_MAX_VERTS = 48
+LOOSE_LAYER = re.compile(r"MOBIL|MUEBLE|FURN|EQUIP", re.IGNORECASE)
 FIXED_LAYER = re.compile(r"FIJO|FIXED|BUILT|EMPOTR|MESADA|COUNTER", re.IGNORECASE)
 FIXED_BENCH_WIDTH = 650.0  # mm: narrower built-in pieces are benches
 FIXED_MAX_WIDTH = 2000.0  # mm: wider closed faces are zones or rugs, not furniture
@@ -284,12 +285,16 @@ class _Extractor:
                 "ELLIPSE",
                 "HATCH",
             ) and self.is_furniture_layer(layer):
-                (fixed if FIXED_LAYER.search(layer) else loose).extend(segments(e))
+                if FIXED_LAYER.search(layer):
+                    fixed.extend(segments(e))
+                elif LOOSE_LAYER.search(layer):  # a projections layer mapped for its blocks draws arrows too
+                    loose.extend(segments(e))
         self.columns(column_ents)
         self.glazing(glass)
         self.objects(objects)
         self.fixed(fixed)
         self.fixed(loose, movable=True)
+        self.rugs()
         self.slab()
         rep = self.out.report
         rep["columns"], rep["curtain_walls"] = len(self.out.columns), len(self.out.curtain_walls)
@@ -523,6 +528,28 @@ class _Extractor:
             self.out.report["assumptions"].append(
                 f"built-in furniture drawn as linework: closed faces under {FIXED_BENCH_WIDTH:g} mm wide are benches "
                 f"(450 mm), up to {FIXED_MAX_WIDTH:g} mm counters (900 mm); wider faces (rugs, zones) are left flat"
+            )
+
+    def rugs(self) -> None:
+        """A loose piece drawn as linework with blocks standing inside it (a piano on it, chairs on it) is a rug
+        or a low platform, not a table: 15 mm high."""
+        blocks = [o for o in self.out.objects if not o["id"].startswith("F")]
+        pts = []
+        for o in blocks:
+            xs = [p[0] for p in o["outline"]]
+            ys = [p[1] for p in o["outline"]]
+            pts.append(Point(sum(xs) / len(xs), sum(ys) / len(ys)))
+        n = 0
+        for o in self.out.objects:
+            if o.get("name") != "MOBILIARIO_MESA":
+                continue
+            poly = Polygon(o["outline"])
+            if any(poly.contains(p) for p in pts):
+                o.update(name="MOBILIARIO_ALFOMBRA", category="rug", height=15.0, material="MAT_mobiliario")
+                n += 1
+        if n:
+            self.out.report["assumptions"].append(
+                f"{n} loose piece(s) with furniture standing inside read as rugs or platforms (15 mm), not tables"
             )
 
     def _local_box(self, e: Any) -> list[float] | None:
