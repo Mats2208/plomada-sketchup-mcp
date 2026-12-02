@@ -51,6 +51,10 @@ side by side, glazed façades, 137 column blocks, ~600 furniture blocks, built-i
 - `stack_storeys` also drops, on every floor but the ground one, objects outside all of that floor's slabs
   (context a sheet redraws around each plan).
 
+- `stack_storeys` merges the columns at one grid position on consecutive floors into one continuous column, and
+  refuses storeys already stacked (their columns were merged and moved, so re-aligning them by columns moved a
+  floor 8.5 m in the test project): stack from the side-by-side model.
+
 ### Known issue
 - A build stopped mid-job leaves the units it committed without their storey attribute (the stamp is its last
   unit); they stay where they were when the floors are stacked. Remove them (Plomada entities with no `storey`)
