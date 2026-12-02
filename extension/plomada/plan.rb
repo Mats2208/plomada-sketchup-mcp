@@ -445,6 +445,7 @@ module Plomada
         out['box'] = box
       end
       %w[category layer model].each { |k| out[k] = text(raw[k], "#{path}.#{k}") unless raw[k].nil? }
+      out['mirror'] = choice(raw['mirror'], "#{path}.mirror", %w[x y]) unless raw['mirror'].nil?
       out
     end
 

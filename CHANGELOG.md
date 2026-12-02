@@ -43,6 +43,10 @@ side by side, glazed façades, 137 column blocks, ~600 furniture blocks, built-i
   centres land on the reference floor's (voting over every pair of centres, then the mean of the matches),
   and up to its elevation; `copies` repeat a typical floor as storeys of their own; the site's trees and
   shrubs stay on the ground floor only; underlays are hidden.
+- Objects keep a mirrored INSERT's axis (`mirror`): a library model is turned for the mirrored front, so
+  chairs mirrored in the drawing face their desk too (47 of 100 classroom chairs in the test project).
+- Tables and desks without a library model are a 25 mm top on black tube sled frames in their own axes, not
+  boxes; a linework piece holding a plant is an 800 mm planter.
 - Slab `top_offset` up to 6 m (was 2 m): mezzanines and galleries as slab records with holes and railings.
 - Inference drops stub walls shorter than their thickness, a column's own faces drawn on the wall layer, and
   walls with a vertex outside the region, each reported.

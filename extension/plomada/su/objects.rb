@@ -76,7 +76,13 @@ module Plomada
         size = [0, 1, 2].map { |k| bmax[k] - bmin[k] }
         raise InvalidParams, 'library component is empty' if size[0] <= 0 || size[1] <= 0
 
-        rot = entry[:rot].to_f % 360
+        # the map's rot turns the model's front (-y) to the block's front; a mirrored insert mirrors that front:
+        # on x the turn becomes -rot, on y 180 - rot
+        rot = case rec['mirror']
+              when 'x' then -entry[:rot].to_f
+              when 'y' then 180.0 - entry[:rot].to_f
+              else entry[:rot].to_f
+              end % 360
         sx, sy = (rot % 180).zero? ? [size[0], size[1]] : [size[1], size[0]]
         x0, y0, x1, y1 = rec['box']
         w = x1 - x0

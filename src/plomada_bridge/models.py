@@ -630,6 +630,9 @@ class Object(_Record):
     category: str | None = None
     layer: str | None = None
     model: str | None = Field(default=None, description="library key to use instead of the block name")
+    mirror: Literal["x", "y"] | None = Field(
+        default=None, description="the INSERT is mirrored on this axis of the block (negative scale)"
+    )
     material: str = Field(default="MAT_mobiliario", min_length=1)
 
     @model_validator(mode="after")

@@ -244,3 +244,15 @@ def test_align_offset_finds_the_column_grid() -> None:
     (dx, dy), n = align_offset(floor, grid)
     assert (dx, dy) == (-123_456.0, 2_400.0) and n == 10
     assert align_offset([], grid) == ((0.0, 0.0), 0)
+
+
+def test_mirrored_insert_is_recorded(tmp_path: Path) -> None:
+    path = _sheet(tmp_path)
+    doc = ezdxf.readfile(path)
+    doc.modelspace().add_blockref(
+        "SILLA DE ESCRITORIO", (5.0, 3.0), dxfattribs={"layer": "10. MOBILIARIO", "xscale": -1.0}
+    )
+    doc.saveas(path)
+    res = _infer(path, region=(-5.0, -5.0, 50.0, 20.0))
+    chairs = sorted((o for o in res.plan.objects if o.name == "SILLA DE ESCRITORIO"), key=lambda o: o.at[0])
+    assert [c.mirror for c in chairs] == [None, "x"]

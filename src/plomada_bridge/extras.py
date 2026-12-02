@@ -470,6 +470,10 @@ class _Extractor:
                 )
             elif box is not None:
                 rec["box"] = box
+            # a mirrored insert turns the other way: the library model must be turned for its mirrored front
+            sx, sy = float(e.dxf.xscale), float(e.dxf.yscale)
+            if (sx < 0) != (sy < 0):
+                rec["mirror"] = "x" if sx < 0 else "y"
             self.out.objects.append(rec)
         self.out.report["object_categories"] = dict(cats.most_common())
         self.out.report["skipped_blocks"] = dict(skipped.most_common(30))
