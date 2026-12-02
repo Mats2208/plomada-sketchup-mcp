@@ -52,6 +52,7 @@ PALM = re.compile(r"PALM", re.IGNORECASE)
 SEATS = ("chair", "armchair", "sofa", "stool", "bench")
 SEAT_REACH_MM = 700.0  # a seat this close to a piece's edge sits at it
 INNER_EDGE_MM = 250.0  # a nested outline this close everywhere to its container is the same piece's inner edge
+PLANTER_MM = 800.0  # a drawn planter holding a plant
 DOOR_TAKEN_MM = 700.0  # a door block this close to a wall opening is that opening's door
 LOOSE_LAYER = re.compile(r"MOBIL|MUEBLE|FURN|EQUIP", re.IGNORECASE)
 FIXED_LAYER = re.compile(r"FIJO|FIXED|BUILT|EMPOTR|MESADA|COUNTER", re.IGNORECASE)
@@ -759,7 +760,12 @@ class _Extractor:
             Polygon(o["outline"]) for o in self.out.objects if o.get("category") in ("kitchen", "basin", "appliance")
         ]
         n_table = n_counter = n_bed = 0
-        blocks = [Polygon(o["outline"]) for o in self.out.objects if not o["id"].startswith("F")]
+        # a plant's outline is not drawn around it: what surrounds a plant is its planter (kept, see below)
+        blocks = [
+            Polygon(o["outline"])
+            for o in self.out.objects
+            if not o["id"].startswith("F") and o.get("category") not in ("plant", "tree")
+        ]
         drop: set[str] = set()
         for o in pieces:
             if o.get("category") == "stool":
@@ -804,6 +810,19 @@ class _Extractor:
                     o.update(name="MOBILIARIO_MESA", category="table", height=750.0, material="MAT_madera")
                     n_table += 1
         self.out.objects = [o for o in self.out.objects if o["id"] not in drop]
+        # a piece with a plant standing in it is a planter, PLANTER_MM high, the plant set into it
+        plants = [o for o in self.out.objects if o.get("category") == "plant"]
+        n_planter = 0
+        for o in self.out.objects:
+            if not o["id"].startswith("F") or o.get("category") in ("stool", "door"):
+                continue
+            poly = Polygon(o["outline"])
+            inside = [p for p in plants if poly.contains(Polygon(p["outline"]).centroid)]
+            if inside:
+                o.update(name="JARDINERA", category="planter", height=PLANTER_MM, material="MAT_madera")
+                for p in inside:
+                    p["z"] = max(0.0, PLANTER_MM - 350.0)
+                n_planter += 1
         # a basin, a sink or a hob standing on a counter sits in its top; one with no counter under it keeps its
         # wall-hung height
         tops = [(Polygon(o["outline"]), o) for o in self.out.objects if o.get("category") in ("counter", "table")]
@@ -828,6 +847,7 @@ class _Extractor:
             "tables": n_table,
             "counters": n_counter,
             "beds": n_bed,
+            "planters": n_planter,
         }
 
     def _local_box(self, e: Any) -> list[float] | None:

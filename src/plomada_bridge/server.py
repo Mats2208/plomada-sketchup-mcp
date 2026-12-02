@@ -57,6 +57,7 @@ from .models import (
 from .preview import PreviewError, render, save
 from .repair import MAX_REPAIRS, repair_overlap
 from .revit_plan import HORIZUN_SCHEMA_VERSION, RevitStorey, plan_to_revit
+from .stack import align_offset, centres
 
 INSTRUCTIONS = """\
 Plomada models architecture inside a running SketchUp (2025 on Windows, 2026 on macOS) from plans drawn in any CAD.
@@ -184,6 +185,21 @@ class PlanInput(BaseModel):
         ),
     ]
     site_on_ground: Annotated[bool, Field(description="place this plan's site at ground_level_mm itself")] = False
+
+
+class StackCopy(BaseModel):
+    """A copy of a typical floor, as a storey of its own."""
+
+    name: Annotated[str, Field(pattern=STOREY_PATTERN)]
+    elevation: Annotated[float, Field(ge=ELEVATION_MIN_MM, le=ELEVATION_MAX_MM, description="mm of its floor")]
+
+
+class StackStorey(BaseModel):
+    """One floor for stack_storeys."""
+
+    name: Annotated[str, Field(pattern=STOREY_PATTERN)]
+    elevation: Annotated[float, Field(ge=ELEVATION_MIN_MM, le=ELEVATION_MAX_MM, description="mm of its floor")]
+    copies: list[StackCopy] = Field(default_factory=list)
 
 
 class RevitStoreyInput(BaseModel):
@@ -835,6 +851,59 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
         params = {"margin": margin, "thickness": thickness, "material": material}
         return await b.mutate("add_terrain", "add_terrain", params, ctx)
 
+    @mcp.tool(annotations=_mut(destructive=True, idempotent=False))
+    @exact_errors
+    async def stack_storeys(
+        ctx: Context,
+        storeys: Annotated[
+            list[StackStorey],
+            Field(min_length=1, description="every floor to stack: its name, the elevation of its floor (mm), copies"),
+        ],
+        reference: Annotated[
+            str, Field(pattern=STOREY_PATTERN, description="the floor the others are aligned to (its plan stays put)")
+        ],
+        align: Annotated[
+            Literal["columns", "none"],
+            Field(description="columns: each floor moved in plan so its column centres land on the reference's"),
+        ] = "columns",
+        site_storey: Annotated[
+            str | None,
+            Field(description="the ground floor: the only one that keeps the site's trees, palms and shrubs"),
+        ] = None,
+        hide_underlays: Annotated[bool, Field(description="hide tag Referencia_CAD afterwards")] = True,
+    ) -> dict[str, Any]:
+        """0.7: floors built side by side (each where an architect's sheet draws it, at elevation 0) become one
+        building: each floor moves in plan so its columns land on the reference floor's columns, and up to its
+        elevation; `copies` repeat a typical floor (N09-13 -> N10..N13). The site's trees and shrubs stay only on
+        site_storey. Work on a copy of the side-by-side model (save_model(path=...) first)."""
+        offsets: dict[str, dict[str, Any]] = {}
+        if align == "columns":
+            ref = await b.read("stack_storeys", "get_plan", {"storey": reference})
+            ref_c = centres(ref.get("columns", []))
+            if not ref_c:
+                raise ToolError(f"stack_storeys refused its input (-32004): reference {reference} has no columns")
+            for s in storeys:
+                plan = ref if s.name == reference else await b.read("stack_storeys", "get_plan", {"storey": s.name})
+                (dx, dy), n = align_offset(centres(plan.get("columns", [])), ref_c)
+                offsets[s.name] = {"dx": dx, "dy": dy, "matched_columns": n}
+        moves = []
+        for s in storeys:
+            o = offsets.get(s.name, {"dx": 0.0, "dy": 0.0})
+            moves.append(
+                {
+                    "storey": s.name,
+                    "dx": o["dx"],
+                    "dy": o["dy"],
+                    "elevation": s.elevation,
+                    "copies": [c.model_dump() for c in s.copies],
+                }
+            )
+        params = {"moves": moves, "site_storey": site_storey, "hide_underlays": hide_underlays}
+        result = await b.mutate("stack_storeys", "stack_storeys", params, ctx, deadline_ms=600_000)
+        if isinstance(result, dict):
+            result["offsets"] = offsets
+        return result
+
     @mcp.tool(annotations=_mut(destructive=False, idempotent=True))
     @exact_errors
     async def save_model(
@@ -878,9 +947,7 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
             Field(description="layers left out, case-insensitive, * wildcards (e.g. ['*EJES*', '*COTA*'])"),
         ] = None,
         z: Annotated[float, Field(ge=-100_000, le=100_000, description="mm: height of the lines")] = 5.0,
-        offset: Annotated[
-            tuple[float, float] | None, Field(description="[dx, dy] mm added to every point")
-        ] = None,
+        offset: Annotated[tuple[float, float] | None, Field(description="[dx, dy] mm added to every point")] = None,
     ) -> dict[str, Any]:
         """0.7: lays the CAD drawing itself flat in the model, as edges in group <name>_calco on tag
         Referencia_CAD (blocks exploded, curves flattened, hatches as their boundaries), so the 3D stands on its

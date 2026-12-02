@@ -11,6 +11,11 @@ All notable changes to this project are documented here. The format follows
 Real architects' drawings, tested on a 12-floor student project (a cultural centre: one DWG with every floor
 side by side, glazed façades, 137 column blocks, ~600 furniture blocks, built-in furniture as linework).
 
+### Fixed
+- A job that ran across a save (auto-save included) stopped with "the active model changed": SketchUp gives
+  the model a new guid on every save and the job fingerprint used it. The fingerprint is now the model object
+  and its top-level entity count.
+
 ### Added
 - `plan_from_dxf(region=...)`: reads one plan of a sheet that holds several; coordinates stay the drawing's, so
   floors built at `elevation=0` sit side by side instead of stacked.
@@ -34,6 +39,11 @@ side by side, glazed façades, 137 column blocks, ~600 furniture blocks, built-i
   around a block); built-in pieces closed against wall faces; basins and hobs seated in their counter; door
   blocks outside wall openings built as closed leaves from their swing arc; short thick pieces against a column
   built as solid columns.
+- `stack_storeys`: floors built side by side become one building. Each floor moves in plan so its column
+  centres land on the reference floor's (voting over every pair of centres, then the mean of the matches),
+  and up to its elevation; `copies` repeat a typical floor as storeys of their own; the site's trees and
+  shrubs stay on the ground floor only; underlays are hidden.
+- Slab `top_offset` up to 6 m (was 2 m): mezzanines and galleries as slab records with holes and railings.
 - Inference drops stub walls shorter than their thickness, a column's own faces drawn on the wall layer, and
   walls with a vertex outside the region, each reported.
 

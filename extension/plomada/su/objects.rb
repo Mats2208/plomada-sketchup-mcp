@@ -18,6 +18,9 @@ module Plomada
       SANITARY = %w[toilet basin shower].freeze
       GREEN = %w[tree plant].freeze
       FITS = %w[footprint real stretch].freeze
+      TABLES = %w[table].freeze
+      TABLE_TOP_MM = 25.0
+      TUBE_MM = 40.0
 
       module_function
 
@@ -115,10 +118,47 @@ module Plomada
           base = square(cx, cy, stem)
           add(model, g, Geometry.prism_faces(base, z0, stem_top), cat == 'tree' ? 'MAT_madera' : 'MAT_hormigon')
           add(model, g, Geometry.prism_faces(ring, stem_top, z1), 'MAT_vegetacion')
+        elsif TABLES.include?(cat)
+          table(model, g, ring, z0, z1)
         else
           mat = SANITARY.include?(cat) ? 'MAT_sanitario' : rec['material'] || 'MAT_mobiliario'
           add(model, g, Geometry.prism_faces(ring, z0, z1), mat)
         end
+      end
+
+      # A table or a desk, not a box (0.7): a 25 mm top of the drawn outline on a sled frame of 40 mm black
+      # tube at each end (two legs, a foot runner and a rail under the top), set in the outline's own axes (its
+      # longest edge), so desks drawn side by side read as single desks joined.
+      def table(model, g, ring, z0, z1)
+        top = TABLE_TOP_MM
+        add(model, g, Geometry.prism_faces(ring, z1 - top, z1), 'MAT_tablero')
+        u, v, o, (u0, u1, v0, v1) = axes(ring)
+        t = TUBE_MM
+        under = z1 - top
+        [u0 + 60.0, u1 - 60.0 - t].each do |ua|
+          ub = ua + t
+          legs = [[v0 + 40.0, v0 + 40.0 + t], [v1 - 40.0 - t, v1 - 40.0]]
+          legs.each { |va, vb| add(model, g, box(o, u, v, ua, ub, va, vb, z0, under), 'MAT_metal') }
+          add(model, g, box(o, u, v, ua, ub, v0 + 40.0, v1 - 40.0, z0, z0 + t), 'MAT_metal')
+          add(model, g, box(o, u, v, ua, ub, v0 + 40.0, v1 - 40.0, under - t, under), 'MAT_metal')
+        end
+      end
+
+      # The outline's own axes: u along its longest edge, v across, origin and extents [u0, u1, v0, v1].
+      def axes(ring)
+        a, b = ring.each_with_index.map { |p, i| [p, ring[(i + 1) % ring.size]] }
+                   .max_by { |p, q| Math.hypot(q[0] - p[0], q[1] - p[1]) }
+        len = Math.hypot(b[0] - a[0], b[1] - a[1])
+        u = [(b[0] - a[0]) / len, (b[1] - a[1]) / len]
+        v = [-u[1], u[0]]
+        us = ring.map { |p| ((p[0] - a[0]) * u[0]) + ((p[1] - a[1]) * u[1]) }
+        vs = ring.map { |p| ((p[0] - a[0]) * v[0]) + ((p[1] - a[1]) * v[1]) }
+        [u, v, a, [us.min, us.max, vs.min, vs.max]]
+      end
+
+      def box(o, u, v, ua, ub, va, vb, z0, z1)
+        pt = ->(s, t) { [o[0] + (u[0] * s) + (v[0] * t), o[1] + (u[1] * s) + (v[1] * t)] }
+        Geometry.prism_faces(Geometry.ccw_ring([pt.call(ua, va), pt.call(ub, va), pt.call(ub, vb), pt.call(ua, vb)]), z0, z1)
       end
 
       def add(model, g, faces, mat)

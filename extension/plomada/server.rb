@@ -493,8 +493,11 @@ module Plomada
       result
     end
 
+    # Not the guid: SketchUp gives the model a new guid on every save, auto-save included, so a job that ran
+    # across an auto-save was stopped as "the active model changed". The model object itself is compared
+    # (equal?) in fingerprint_ok?; its top-level entity count tells another hand's edit.
     def fingerprint(model)
-      [model.guid, model.entities.size]
+      [model.entities.size]
     rescue StandardError
       [nil, nil]
     end

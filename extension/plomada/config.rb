@@ -90,7 +90,7 @@ module Plomada
     site_snap_mm: 1500.0,                  # mm; the site goes on the storey this close to ground level
 
     # --- slabs -------------------------------------------------------------------
-    slab_top_offset_max_mm: 2000.0,        # mm, largest step of a slab top off the storey floor
+    slab_top_offset_max_mm: 6000.0,        # mm, largest step of a slab top off the storey floor (0.7: mezzanines)
     boolean_probe_mm: 0.05,                # mm, side probe that classifies edges in slab unions
 
     # --- railings (tag Barandas) -------------------------------------------------
@@ -151,6 +151,7 @@ module Plomada
       'MAT_piso_porcelanato' => [[208, 203, 195], 1.0],
       'MAT_cesped' => [[92, 138, 68], 1.0],
       'MAT_mobiliario' => [[196, 186, 170], 1.0],
+      'MAT_tablero' => [[244, 243, 240], 1.0],
       'MAT_sanitario' => [[248, 248, 246], 1.0],
       'MAT_pavimento' => [[176, 172, 164], 1.0],
       'MAT_agua' => [[70, 150, 190], 0.6],

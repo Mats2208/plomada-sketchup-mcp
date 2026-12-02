@@ -102,6 +102,16 @@ to look at each plan on its own):
   arc's centre, closed toward the arc end the drawn leaf does not reach.
 - *Short thick wall pieces against a column* are built as solid columns, never walls with a window.
 
+**From the sheet to one building.** Keep the side-by-side model; `save_model(path=<new file>)` and, in the
+copy, `stack_storeys(storeys=[{name, elevation, copies}], reference=<ground floor>, site_storey=<ground>)`.
+Floors align by their columns (check `offsets.matched_columns`: every floor should match most of its
+columns; confirm against a core element such as the stair block). Elevations are cumulative storey heights
+plus slab; a typical floor drawn once (N09-13) is given as `copies`.
+
+**Mezzanines and stairs the drawing only projects** (lines on a projection layer): a slab record with
+`top_offset` (up to 6 m) and a hole over its stair, a railing `on` it, and the stair as step slabs or a
+`stairs` record measured from the stair block.
+
 **Review like an architect, floor by floor.** After each floor: a top view beside the CAD crop and two or
 three close views (`capture_view`); name what is wrong, fix the rule or add the missing piece to the plan,
 rebuild that floor, look again. Never rebuild every floor blind.

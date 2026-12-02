@@ -9,6 +9,7 @@ require_relative 'su/tools'
 require_relative 'su/drawings'
 require_relative 'su/library_prep'
 require_relative 'su/objects'
+require_relative 'su/stack'
 
 module Plomada
   # The wire methods the bridge calls. Reads answer within the tick; jobs run
@@ -48,6 +49,7 @@ module Plomada
       r.job('add_roof') { |p, ctx| SU::Edit.add_roof(p, ctx) }
       r.job('add_terrain') { |p, ctx| SU::Edit.add_terrain(p, ctx) }
       r.job('add_underlay') { |p, ctx| SU::Underlay.job(p, ctx) }
+      r.job('stack_storeys') { |p, ctx| SU::Stack.job(p, ctx) }
       r.job('set_material') { |p, ctx| SU::Edit.set_material(p, ctx) }
       r.job('create_scene') { |p, ctx| SU::Scenes.create(p, ctx) }
       r.job('auto_scenes') { |p, ctx| SU::Scenes.auto(p, ctx) }

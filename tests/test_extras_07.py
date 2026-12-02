@@ -234,3 +234,13 @@ def test_context_rules(tmp_path: Path) -> None:
     assert by["MOBILIARIO_FIJO_MESADA"][0].height == 900, "a counter drawn against a wall closes on its face"
     canopy = by["COPA_X"][0]
     assert canopy.model == "VEG_ARBOL_MEDIANO" and canopy.category == "tree"
+
+
+def test_align_offset_finds_the_column_grid() -> None:
+    from plomada_bridge.stack import align_offset
+
+    grid = [(x * 8500.0, y * 6500.0) for x in range(4) for y in range(3)]
+    floor = [(x + 123_456.0, y - 2_400.0) for x, y in grid[2:]]  # the same grid drawn elsewhere, two columns fewer
+    (dx, dy), n = align_offset(floor, grid)
+    assert (dx, dy) == (-123_456.0, 2_400.0) and n == 10
+    assert align_offset([], grid) == ((0.0, 0.0), 0)

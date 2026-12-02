@@ -127,8 +127,8 @@ def test_new_record_refusals_name_the_field_like_the_extension():
     raw["pools"][0]["raised"] = "maybe"
     assert refuse(raw) == 'pools[0].raised must be auto, true or false, got "maybe"'
     raw = full_plan()
-    raw["slabs"][1]["top_offset"] = 2500
-    assert refuse(raw) == "slabs[1].top_offset must be within +-2000 mm, got 2500"
+    raw["slabs"][1]["top_offset"] = 6500
+    assert refuse(raw) == "slabs[1].top_offset must be within +-6000 mm, got 6500"
     raw = full_plan()
     raw["slabs"][1]["outline"] = [[0, 0], [1000, 0], [2000, 0]]
     assert refuse(raw) == "slabs[1].outline encloses no area"
