@@ -55,6 +55,13 @@ side by side, glazed façades, 137 column blocks, ~600 furniture blocks, built-i
   refuses storeys already stacked (their columns were merged and moved, so re-aligning them by columns moved a
   floor 8.5 m in the test project): stack from the side-by-side model.
 
+- `convert_version` (and Extensions > Plomada > Convert file version...): stamps a .skp as saved by another
+  SketchUp of the 2021+ family (header and meta.dat version; for targets before 2025 the PBR material data is
+  removed). Versions 2020 and older use another format and are refused. Note: a 2021 SketchUp already opens 2025
+  and 2026 files (checked with a file re-saved by 2026), so this is a fallback, not a requirement.
+- `object_face_budget` (20 000 faces): a library object heavier than that is refused and built as its outline,
+  with a warning. In the test project one woven armchair (143 840 faces x 31 copies) was 4.5 M of 12.3 M faces.
+
 ### Known issue
 - A build stopped mid-job leaves the units it committed without their storey attribute (the stamp is its last
   unit); they stay where they were when the floors are stacked. Remove them (Plomada entities with no `storey`)

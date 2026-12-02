@@ -100,6 +100,8 @@ module Plomada
     menu = UI.menu('Extensions').add_submenu(EXTENSION_NAME)
     menu.add_item('Settings...') { SettingsDialog.show }
     menu.add_item('Restart server') { App.restart }
+    menu.add_separator
+    menu.add_item('Convert file version...') { SU::SkpVersion.dialog }
     file_loaded(__FILE__)
     App.start
   end

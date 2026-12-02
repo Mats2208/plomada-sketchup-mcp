@@ -169,6 +169,7 @@ module Plomada
     capture_width: 1280,                   # px
     capture_height: 720,                   # px
     capture_jpeg_quality: 0.7,             # JPEG quality 0-1
+    object_face_budget: 20_000,            # faces; a library object heavier than this falls back to massing
     capture_max_bytes: 350_000,            # bytes; larger captures shrink and retry
     capture_shrink: 0.85,                  # factor per retry (15 percent steps)
     capture_min_side: 160,                 # px, smallest side a shrink may reach

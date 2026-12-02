@@ -70,6 +70,12 @@ module Plomada
       # box in x and y, real keeps the model's own size times scale.
       def place_model(model, entities, entry, rec)
         defn = Library.definition_for(model, entry)
+        faces = Library.face_count(defn)
+        budget = CONFIG[:object_face_budget]
+        if faces > budget
+          # one object over the budget, copied a few dozen times, makes a model lag on any computer
+          raise InvalidParams, "#{File.basename(entry[:path])} has #{faces} faces (budget #{budget}): use a lighter model"
+        end
         bb = defn.bounds
         bmin = SU.to_mm(bb.min)
         bmax = SU.to_mm(bb.max)

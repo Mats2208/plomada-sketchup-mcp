@@ -57,6 +57,7 @@ from .models import (
 from .preview import PreviewError, render, save
 from .repair import MAX_REPAIRS, repair_overlap
 from .revit_plan import HORIZUN_SCHEMA_VERSION, RevitStorey, plan_to_revit
+from .skpversion import SkpVersionError, convert, target_build
 from .stack import align_offset, centres
 
 INSTRUCTIONS = """\
@@ -850,6 +851,26 @@ def create_server(bridge: Bridge | None = None) -> MCPServer:
         built, its top at the underside of the ground-floor slab, with a hole under each building."""
         params = {"margin": margin, "thickness": thickness, "material": material}
         return await b.mutate("add_terrain", "add_terrain", params, ctx)
+
+    @mcp.tool(annotations=_mut(destructive=False, idempotent=True))
+    @exact_errors
+    async def convert_version(
+        path: Annotated[str, Field(min_length=1, description="the .skp to convert (it is not modified)")],
+        version: Annotated[str, Field(description="target: a year 2021..2026 or a build like 23.0.419")],
+        out_path: Annotated[
+            str | None, Field(description="where to write; default <name>_<year>.skp beside it")
+        ] = None,
+    ) -> dict[str, Any]:
+        """0.7: stamps a .skp as saved by another SketchUp of the 2021+ family, so an older 2021+ SketchUp opens
+        it as its own: the header and meta.dat version, and for a target before 2025 the 2025 PBR material data
+        removed. 2020 and older use another format and are refused. Works with SketchUp closed. Also in
+        SketchUp: Extensions > Plomada > Convert file version..."""
+        try:
+            build = target_build(version)
+            dst = out_path or str(Path(path).with_name(f"{Path(path).stem}_{2000 + int(build.split('.')[0])}.skp"))
+            return await asyncio.to_thread(convert, path, dst, version)
+        except (SkpVersionError, OSError) as exc:
+            raise ToolError(f"convert_version refused its input (-32004): {exc}. Fix it and call again.") from None
 
     @mcp.tool(annotations=_mut(destructive=True, idempotent=False))
     @exact_errors
