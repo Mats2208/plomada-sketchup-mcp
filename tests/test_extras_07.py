@@ -4,6 +4,7 @@ and the underlay segments."""
 
 from __future__ import annotations
 
+import itertools
 import math
 from pathlib import Path
 
@@ -198,7 +199,7 @@ def _sheet_context(tmp_path: Path) -> Path:
         (2.5 * math.cos(t / 300 * math.tau) * (1 + 0.05 * math.sin(7 * t)), 2.5 * math.sin(t / 300 * math.tau))
         for t in range(600)
     ]
-    for a, b in zip(pts, pts[1:], strict=False):
+    for a, b in itertools.pairwise(pts):
         tree.add_line(a, b)
     msp = doc.modelspace()
     _room(msp, 0.0, w=12.0, d=8.0)
